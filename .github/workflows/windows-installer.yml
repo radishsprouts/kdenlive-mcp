@@ -1,0 +1,211 @@
+# Windows のインストーラ（NSIS）を GitHub Actions で作る。
+#
+# 流れは KDE の公式 CI（Craft）と同じ。写した元（2026-12-08 に取得）:
+#   https://invent.kde.org/sysadmin/craft-ci/-/raw/master/gitlab-templates/blocks/windows-base.yml
+#   https://invent.kde.org/sysadmin/craft-ci/-/raw/master/gitlab-templates/windows-mingw64-qt6.yml
+#   https://invent.kde.org/sysadmin/craft-ci/-/raw/master/qt6/CraftConfig.ini （[windows-mingw_64-gcc] 節。設定は .github/craftmaster/CraftConfig.ini）
+#
+# 起動:
+#   - タグ v*-ai*（例 v26.08.3-ai1）の push: インストーラを作り、GitHub Releases の「下書き」に置く
+#     （公開は手で行う。このワークフローは公開しない）
+#   - 手動（workflow_dispatch）: インストーラを作り、Actions の成果物（3日間）に置く。リリースは作らない
+#
+# 2つのジョブに分ける（1ジョブの上限 6 時間に備える）:
+#   - deps: Craft の準備と、依存のインストール（キャッシュから落とす。無い物はソースからビルドする）。
+#           結果の C:\CR を actions/cache（10GB まで）に置く
+#   - build: キャッシュを戻し、kdenlive のビルドと NSIS のパッケージ。タグの時は下書きへ上げる
+#   build も --install-deps を実行するので、キャッシュが戻らなくても（枠を超えた時など）結果は正しい
+#   （その分、時間が増える）。
+#
+# 署名はしない（SmartScreen の警告が出る。リリースの説明の雛形に書いてある）。
+name: windows-installer
+
+on:
+  push:
+    tags:
+      - 'v*-ai*'
+  workflow_dispatch:
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Craft のキャッシュの版を変えた時などに、actions/cache を作り直すための印
+  CRAFT_CACHE_EPOCH: v1
+
+jobs:
+  deps:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: ディスクの空きを記録する（開始時）
+        shell: pwsh
+        run: |
+          . .github/craftmaster/craft-common.ps1
+          Show-Disk '開始時'
+
+      - name: Craft のキャッシュ（C:\CR）を戻す
+        uses: actions/cache@v4
+        with:
+          path: C:\CR
+          key: craft-root-${{ env.CRAFT_CACHE_EPOCH }}-${{ hashFiles('.github/craftmaster/CraftConfig.ini', '.github/craftmaster/craft-common.ps1') }}
+
+      - name: Craft を準備する（CraftMaster）
+        shell: pwsh
+        run: |
+          . .github/craftmaster/craft-common.ps1
+          Initialize-CraftMaster
+          Repair-CraftJunction
+          # 設定と Craft の clone を作る
+          Run-CraftMaster --setup
+          # Craft 本体を最新にする
+          Run-CraftMaster -c -i --options virtual.ignored=True --update craft
+          Sync-PinnedBlueprints
+
+      - name: 依存をインストールする（キャッシュから。無い物はソースからビルド）
+        shell: pwsh
+        run: |
+          . .github/craftmaster/craft-common.ps1
+          Run-CraftMaster -c --install-deps --options "[CodeSigning]Enabled=False" kdenlive
+          Run-CraftMaster -c -i --update nsis
+
+      - name: ディスクの空きを記録する（終了時）
+        if: always()
+        shell: pwsh
+        run: |
+          . .github/craftmaster/craft-common.ps1
+          Show-Disk '依存のインストール後'
+          if (Test-Path C:\CR) { '{0:N1} GB（C:\CR）' -f ((Get-ChildItem C:\CR -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1GB) | Write-Host }
+
+      - name: Craft のログを上げる（失敗した時）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: craft-logs-deps
+          path: C:\CR\windows-mingw_64-gcc\logs
+          retention-days: 7
+          if-no-files-found: ignore
+
+  build:
+    needs: deps
+    runs-on: windows-2022
+    timeout-minutes: 350
+    permissions:
+      contents: write   # タグの時、Releases の下書きを作る
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: ディスクの空きを記録する（開始時）
+        shell: pwsh
+        run: |
+          . .github/craftmaster/craft-common.ps1
+          Show-Disk '開始時'
+
+      - name: Craft のキャッシュ（C:\CR）を戻す
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\CR
+          key: craft-root-${{ env.CRAFT_CACHE_EPOCH }}-${{ hashFiles('.github/craftmaster/CraftConfig.ini', '.github/craftmaster/craft-common.ps1') }}
+
+      - name: Craft を準備する（CraftMaster）
+        shell: pwsh
+        run: |
+          . .github/craftmaster/craft-common.ps1
+          Initialize-CraftMaster
+          Repair-CraftJunction
+          Run-CraftMaster --setup
+          Run-CraftMaster -c -i --options virtual.ignored=True --update craft
+          Sync-PinnedBlueprints
+          # キャッシュが戻っていれば何もせず、無ければここでインストールする
+          Run-CraftMaster -c --install-deps --options "[CodeSigning]Enabled=False" kdenlive
+          Run-CraftMaster -c -i --update nsis
+
+      - name: kdenlive をビルドする（このチェックアウトを srcDir にする）
+        shell: pwsh
+        run: |
+          . .github/craftmaster/craft-common.ps1
+          $src = Get-SrcDir
+          Write-Host "srcDir = $src"
+          Run-CraftMaster -c --no-cache --options "kdenlive.srcDir=$src" kdenlive
+
+      - name: インストーラ（NSIS）を作る
+        shell: pwsh
+        run: |
+          . .github/craftmaster/craft-common.ps1
+          $src = Get-SrcDir
+          Show-Disk 'パッケージ作成の前'
+          Run-CraftMaster -c --package --options "kdenlive.srcDir=$src" --options "[CodeSigning]Enabled=False" kdenlive
+          $packageDir = (Run-CraftMaster -c -q --get "packageDestinationDir()" virtual/base | Select-Object -Last 1).ToString().Trim()
+          Write-Host "packageDestinationDir = $packageDir"
+          $out = Join-Path $env:GITHUB_WORKSPACE 'kde-ci-packages'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Get-ChildItem -Path $packageDir -Recurse -Include *.exe, *.sha256 | Copy-Item -Destination $out
+          Get-ChildItem $out | Format-Table Name, Length
+          if (-not (Get-ChildItem $out -Filter *.exe)) { throw 'インストーラ（.exe）が見つからない' }
+          Get-ChildItem $out -Filter *.sha256 | ForEach-Object { Get-Content $_.FullName }
+
+      - name: ディスクの空きを記録する（終了時）
+        if: always()
+        shell: pwsh
+        run: |
+          . .github/craftmaster/craft-common.ps1
+          Show-Disk '終了時'
+
+      - name: 成果物に上げる（手動の実行だけ）
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kdenlive-windows-installer
+          path: kde-ci-packages
+          retention-days: 3
+
+      - name: Releases の下書きに置く（タグの時だけ。公開はしない）
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)-ai.*$') { throw "タグの形が違う: $env:TAG" }
+          $kdenliveVersion = $Matches[1]
+          $notes = (Get-Content .github/release-notes-template.md -Raw -Encoding utf8) `
+              -replace '\{\{TAG\}\}', $env:TAG `
+              -replace '\{\{KDENLIVE_VERSION\}\}', $kdenliveVersion
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8
+          $files = Get-ChildItem kde-ci-packages | ForEach-Object { $_.FullName }
+          gh release view $env:TAG 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            # 再実行: 既にある（下書きの）リリースへ上書きで上げる
+            gh release upload $env:TAG @files --clobber
+          } else {
+            gh release create $env:TAG @files --draft --title "Kdenlive $kdenliveVersion（AI 操作用の窓口つき） $env:TAG" --notes-file $notesFile
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'gh release に失敗' }
+
+      - name: Craft のログを上げる（失敗した時）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: craft-logs-build
+          path: C:\CR\windows-mingw_64-gcc\logs
+          retention-days: 7
+          if-no-files-found: ignore
