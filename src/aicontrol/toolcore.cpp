@@ -114,6 +114,10 @@ void registerAllTools(ToolRegistry &registry)
     registerProjectTools(registry);
     registerBinTools(registry);
     registerTimelineTools(registry);
+    registerTitleTools(registry);
+    registerTransitionTools(registry);
+    registerEffectTools(registry);
+    registerSubtitleTools(registry);
 }
 
 // ---- Schema ----

@@ -86,6 +86,10 @@ void registerAllTools(ToolRegistry &registry);
 void registerProjectTools(ToolRegistry &registry);
 void registerBinTools(ToolRegistry &registry);
 void registerTimelineTools(ToolRegistry &registry);
+void registerTitleTools(ToolRegistry &registry);
+void registerTransitionTools(ToolRegistry &registry);
+void registerEffectTools(ToolRegistry &registry);
+void registerSubtitleTools(ToolRegistry &registry);
 
 // ---- JSON Schema の組み立て ----
 namespace Schema {

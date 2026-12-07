@@ -9,7 +9,7 @@
 // 作業用のファイル（素材・保存したプロジェクト）は OS の一時フォルダに作る。
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -155,12 +155,15 @@ async function main() {
     'kdenlive_status', 'app_quit', 'project_profiles', 'project_new', 'project_open', 'project_save', 'media_import', 'media_add_color',
     'media_list', 'media_info', 'track_list', 'track_add', 'track_mute', 'timeline_insert', 'timeline_move', 'timeline_trim', 'timeline_cut',
     'timeline_delete', 'timeline_speed', 'build_sequence', 'timeline_state', 'guide_add', 'undo', 'redo', 'history', 'batch',
+    // タイトルと効果
+    'title_add', 'transition_add', 'effect_available', 'effect_add', 'effect_set', 'effect_list', 'effect_remove', 'fade', 'audio_volume',
+    'subtitle_import', 'subtitle_add', 'subtitle_edit', 'subtitle_remove', 'subtitle_list', 'subtitle_style',
   ];
   {
     const r = await rpc('tools/list', {}, { token });
     const names = (r.json?.result?.tools ?? []).map((t) => t.name);
     const missing = expectedTools.filter((n) => !names.includes(n));
-    record('tools/list に基本の編集の全ツールがある', missing.length === 0, missing.length ? `無い: ${missing.join(', ')}` : `${names.length} 件`);
+    record('tools/list に全ツールがある', missing.length === 0, missing.length ? `無い: ${missing.join(', ')}` : `${names.length} 件`);
   }
 
   // ---- 状態・プロファイル ----
@@ -221,7 +224,7 @@ async function main() {
   await expectOk('guide_add', 'guide_add', { position: 3, comment: 'smoke-guide' }, null);
 
   // ---- build_sequence ----
-  await expectOk('build_sequence', 'build_sequence', {
+  const seq = await expectOk('build_sequence', 'build_sequence', {
     track_id: added.data.track_id,
     start: 20,
     mode: 'video',
@@ -281,6 +284,140 @@ async function main() {
   await expectOk('redo', 'redo', {}, null);
   const afterRedo = countClips((await call('timeline_state')).data);
   record('redo でクリップ数が戻る', afterRedo === beforeUndo, `${afterUndo} → ${afterRedo}`);
+
+  // ================= タイトルと効果: タイトル・トランジション・エフェクト・フェード・音量・字幕 =================
+  const histCount = async () => (await call('history', { limit: 1 })).data.count;
+  const stateOf = async () => (await call('timeline_state')).data;
+  const allClips = (s) => (s.tracks ?? []).flatMap((t) => (t.clips ?? []).map((c) => ({ ...c, track_id: c.track_id ?? t.track_id })));
+  const v2 = added.data.track_id;
+
+  // ---- タイトル ----
+  const t0 = await histCount();
+  const t1 = await expectOk('title_add lower_third (サブテキスト付き)', 'title_add', {
+    text: 'テスト太郎', subtext: '日本語のタイトル', style: 'lower_third', track_id: v2, position: 30, duration: 3,
+  }, (d) => (d.clip_id >= 0 && d.bin_id && d.style === 'lower_third' ? null : `戻り値が想定と違う: ${JSON.stringify(d).slice(0, 300)}`));
+  record('title_add は取り消し 1 回で戻せる（履歴が増える）', (await histCount()) > t0, `前=${t0} 後=${await histCount()}`);
+  record('title_add の既定フォントは Noto Sans JP（無ければ代替）', typeof t1.data.font === 'string' && t1.data.font.length > 0, `font=${t1.data.font}`);
+  await expectOk('title_add center_big', 'title_add', { text: '大きな見出し', style: 'center_big', track_id: v2, position: 36, duration: 2 },
+    (d) => (d.clip_id >= 0 ? null : 'clip_id が無い'));
+  await expectOk('title_add caption_band (個別指定で上書き)', 'title_add', {
+    text: '帯のテロップ', style: 'caption_band', track_id: v2, position: 40, duration: 2, color: '#ffe000', bold: false, font_size: 60, align: 'center',
+  }, (d) => (d.clip_id >= 0 ? null : 'clip_id が無い'));
+  const stTitle = await stateOf();
+  record('title_add のクリップがタイムラインにある', allClips(stTitle).some((c) => c.clip_id === t1.data.clip_id), `clip_id=${t1.data.clip_id}`);
+  await expectError('title_add (映像でないトラックは拒否)', 'title_add', { text: 'x', track_id: audioTrack?.track_id, position: 50 }, 'BAD_ARGUMENT');
+  await expectError('title_add (text が空は拒否)', 'title_add', { text: '', track_id: v2, position: 50 }, 'BAD_ARGUMENT');
+  await expectError('title_add (無いトラックは NOT_FOUND)', 'title_add', { text: 'x', track_id: 999999, position: 50 }, 'NOT_FOUND');
+  await expectError('title_add (style 不正は拒否)', 'title_add', { text: 'x', track_id: v2, position: 50, style: 'nothing' }, 'BAD_ARGUMENT');
+
+  // ---- トランジション ----
+  const seqIds = (seq.data.placed ?? []).map((p) => p.clip_id);
+  const tr0 = await histCount();
+  await expectOk('transition_add mix (同じトラックの隣り合うクリップ)', 'transition_add', { kind: 'mix', clip_id: seqIds[0], side: 'end', duration: 0.25 },
+    (d) => (d.kind === 'mix' ? null : JSON.stringify(d).slice(0, 200)));
+  record('transition_add mix は履歴を 1 件だけ増やす', (await histCount()) === tr0 + 1, `前=${tr0} 後=${await histCount()}`);
+  await expectError('transition_add mix (もう付いている所は拒否)', 'transition_add', { kind: 'mix', clip_id: seqIds[0], side: 'end', duration: 0.25 }, 'FAILED');
+  await expectError('transition_add mix (隣が無い端は拒否)', 'transition_add', { kind: 'mix', clip_id: seqIds[2], side: 'end' }, 'BAD_ARGUMENT');
+  await expectError('transition_add mix (無いクリップは NOT_FOUND)', 'transition_add', { kind: 'mix', clip_id: 999999 }, 'NOT_FOUND');
+  const tr1 = await histCount();
+  await expectOk('transition_add composition (トラックをまたぐ)', 'transition_add', { kind: 'composition', track_id: v2, type: 'dissolve', position: 0.5, duration: 1 },
+    (d) => (d.composition_id >= 0 ? null : `composition_id が無い: ${JSON.stringify(d).slice(0, 200)}`));
+  record('transition_add composition は履歴を 1 件だけ増やす', (await histCount()) === tr1 + 1, `前=${tr1} 後=${await histCount()}`);
+  await expectError('transition_add composition (無い種類は拒否)', 'transition_add', { kind: 'composition', track_id: v2, type: 'nothing', position: 3, duration: 1 }, 'BAD_ARGUMENT');
+  await expectError('transition_add (kind 不正は拒否)', 'transition_add', { kind: 'zzz' }, 'BAD_ARGUMENT');
+
+  // ---- エフェクト ----
+  await expectOk('effect_available (video, brightness)', 'effect_available', { query: 'brightness', type: 'video' },
+    (d) => (d.effects?.some((e) => e.effect_id === 'brightness') ? null : `brightness が無い: ${JSON.stringify(d.effects?.map((e) => e.effect_id)).slice(0, 200)}`));
+  await expectOk('effect_available (audio)', 'effect_available', { type: 'audio', limit: 20 }, (d) => (d.count > 0 ? null : '音声エフェクトが 0 件'));
+  const fx0 = await histCount();
+  const fxAdd = await expectOk('effect_add (クリップへ brightness)', 'effect_add', { clip_id: first?.clip_id, effect_id: 'brightness' },
+    (d) => (d.effect?.effect_id === 'brightness' ? null : JSON.stringify(d).slice(0, 300)));
+  record('effect_add は履歴を 1 件だけ増やす', (await histCount()) === fx0 + 1, `前=${fx0} 後=${await histCount()}`);
+  const fxIndex = fxAdd.data.effect?.index ?? 0;
+  await expectOk('effect_list (クリップ)', 'effect_list', { clip_id: first?.clip_id }, (d) =>
+    d.effects?.some((e) => e.effect_id === 'brightness') ? null : `brightness が無い: ${JSON.stringify(d).slice(0, 300)}`);
+  const fx1 = await histCount();
+  const fxSet = await expectOk('effect_set (数値で level を変える)', 'effect_set', { clip_id: first?.clip_id, index: fxIndex, params: { level: 0.5 } },
+    (d) => (d.effect?.params?.some((p) => p.name === 'level' && /0\.5/.test(String(p.value))) ? null : `level が 0.5 になっていない: ${JSON.stringify(d.effect?.params).slice(0, 300)}`));
+  record('effect_set は履歴を増やす', (await histCount()) > fx1, `前=${fx1} 後=${await histCount()}`);
+  await expectError('effect_set (無いパラメーターは NOT_FOUND)', 'effect_set', { clip_id: first?.clip_id, index: fxIndex, params: { nothing: 1 } }, 'NOT_FOUND');
+  await expectError('effect_add (無い effect_id は NOT_FOUND)', 'effect_add', { clip_id: first?.clip_id, effect_id: 'nothing-effect' }, 'NOT_FOUND');
+  await expectError('effect_add (対象なしは拒否)', 'effect_add', { effect_id: 'brightness' }, 'BAD_ARGUMENT');
+  await expectError('effect_list (無いクリップは NOT_FOUND)', 'effect_list', { clip_id: 999999 }, 'NOT_FOUND');
+  await expectError('effect_remove (無い index は NOT_FOUND)', 'effect_remove', { clip_id: first?.clip_id, index: 99 }, 'NOT_FOUND');
+  const fx2 = await histCount();
+  await expectOk('effect_remove', 'effect_remove', { clip_id: first?.clip_id, index: fxIndex }, (d) => (d.removed === 'brightness' ? null : JSON.stringify(d)));
+  record('effect_remove は履歴を増やす', (await histCount()) > fx2, `前=${fx2} 後=${await histCount()}`);
+
+  // ---- フェード ----
+  const fd0 = await histCount();
+  await expectOk('fade (頭 0.5 秒)', 'fade', { clip_id: first?.clip_id, side: 'in', duration: 0.5 }, null);
+  record('fade (新規) は履歴を増やす', (await histCount()) > fd0, `前=${fd0} 後=${await histCount()}`);
+  const fd1 = await histCount();
+  await expectOk('fade (長さを変える)', 'fade', { clip_id: first?.clip_id, side: 'in', duration: 0.8 }, null);
+  record('fade (長さ変更) は履歴を増やす', (await histCount()) > fd1, `前=${fd1} 後=${await histCount()}`);
+  const fd2 = await histCount();
+  await expectOk('fade (長さ 0 で外す)', 'fade', { clip_id: first?.clip_id, side: 'in', duration: 0 }, null);
+  record('fade (外す) は履歴を増やす', (await histCount()) > fd2, `前=${fd2} 後=${await histCount()}`);
+  const fd3 = await histCount();
+  await expectOk('fade (長さ 0 の状態から付け直す)', 'fade', { clip_id: first?.clip_id, side: 'in', duration: 0.4 }, null);
+  record('fade (0 から変更) も undo 1 件を積む', (await histCount()) > fd3, `前=${fd3} 後=${await histCount()}`);
+  await expectOk('fade (尻 0.3 秒)', 'fade', { clip_id: first?.clip_id, side: 'out', duration: 0.3 }, null);
+  await expectError('fade (無いクリップは NOT_FOUND)', 'fade', { clip_id: 999999, side: 'in', duration: 1 }, 'NOT_FOUND');
+  await expectError('fade (side 不正は拒否)', 'fade', { clip_id: first?.clip_id, side: 'mid', duration: 1 }, 'BAD_ARGUMENT');
+
+  // ---- 音量 ----
+  const stAudio = await stateOf();
+  const audioClipOnTl = allClips(stAudio).find((c) => c.track_id === audioTrack?.track_id);
+  const av0 = await histCount();
+  await expectOk('audio_volume (クリップ -6 dB)', 'audio_volume', { clip_id: audioClipOnTl?.clip_id, db: -6 },
+    (d) => (d.db === -6 ? null : JSON.stringify(d).slice(0, 300)));
+  record('audio_volume は履歴を増やす', (await histCount()) > av0, `前=${av0} 後=${await histCount()}`);
+  await expectOk('audio_volume (クリップを上書き -3 dB)', 'audio_volume', { clip_id: audioClipOnTl?.clip_id, db: -3 }, (d) => (d.db === -3 ? null : JSON.stringify(d)));
+  await expectOk('audio_volume (トラック)', 'audio_volume', { track_id: audioTrack?.track_id, db: -2 }, (d) => (d.target === 'track' ? null : JSON.stringify(d)));
+  await expectOk('audio_volume (マスター)', 'audio_volume', { master: true, db: -1 }, (d) => (d.target === 'master' ? null : JSON.stringify(d)));
+  await expectError('audio_volume (範囲外は拒否)', 'audio_volume', { clip_id: audioClipOnTl?.clip_id, db: 200 }, 'BAD_ARGUMENT');
+  await expectError('audio_volume (無いクリップは NOT_FOUND)', 'audio_volume', { clip_id: 999999, db: -3 }, 'NOT_FOUND');
+
+  // ---- 字幕 ----
+  await expectOk('subtitle_list (最初は空)', 'subtitle_list', {}, (d) => (d.count === 0 ? null : `count=${d.count}`));
+  await expectOk('subtitle_style (Default を変える)', 'subtitle_style', { name: 'Default', size: 56, bold: true, color: '#ffffff' },
+    (d) => (d.style?.size === 56 && d.style?.bold === true ? null : JSON.stringify(d).slice(0, 300)));
+  const sub1 = await expectOk('subtitle_add', 'subtitle_add', { text: 'こんにちは', start: 1, duration: 2 },
+    (d) => (d.subtitle?.subtitle_id >= 0 ? null : JSON.stringify(d).slice(0, 300)));
+  await expectOk('subtitle_add (2 件目)', 'subtitle_add', { text: '二行目\nです', start: 4, duration: 2 }, null);
+  await expectError('subtitle_add (同じ層で重なる時間は拒否)', 'subtitle_add', { text: 'x', start: 1.5, duration: 1 }, 'BAD_ARGUMENT');
+  await expectOk('subtitle_list (2 件)', 'subtitle_list', {}, (d) => (d.count === 2 ? null : `count=${d.count}`));
+  await expectOk('subtitle_edit (文字)', 'subtitle_edit', { subtitle_id: sub1.data.subtitle.subtitle_id, text: '書き換え後' },
+    (d) => (d.subtitle?.text === '書き換え後' ? null : JSON.stringify(d).slice(0, 300)));
+  await expectOk('subtitle_edit (長さ)', 'subtitle_edit', { subtitle_id: sub1.data.subtitle.subtitle_id, duration: 1.5 }, null);
+  const srtPath = join(workDir, 'smoke.srt');
+  writeFileSync(srtPath, '1\n00:00:10,000 --> 00:00:12,000\nインポート一\n\n2\n00:00:13,000 --> 00:00:15,000\nインポート二\n', 'utf8');
+  await expectOk('subtitle_import', 'subtitle_import', { path: srtPath }, (d) => (d.imported === 2 ? null : JSON.stringify(d).slice(0, 300)));
+  await expectOk('subtitle_list (インポート後 4 件)', 'subtitle_list', {}, (d) => (d.count === 4 ? null : `count=${d.count}`));
+  await expectError('subtitle_import (無いファイルは拒否)', 'subtitle_import', { path: join(workDir, 'nothing.srt') }, 'NOT_FOUND');
+  const sr0 = await histCount();
+  await expectOk('subtitle_remove', 'subtitle_remove', { subtitle_id: sub1.data.subtitle.subtitle_id }, null);
+  record('subtitle_remove は履歴を増やす', (await histCount()) > sr0, `前=${sr0} 後=${await histCount()}`);
+  await expectOk('subtitle_list (消した後 3 件)', 'subtitle_list', {}, (d) => (d.count === 3 ? null : `count=${d.count}`));
+  await expectOk('undo (字幕の削除を戻す)', 'undo', {}, null);
+  await expectOk('subtitle_list (戻して 4 件)', 'subtitle_list', {}, (d) => (d.count === 4 && d.subtitles.some((s) => s.subtitle_id === sub1.data.subtitle.subtitle_id) ? null : `count=${d.count}`));
+  await expectOk('redo (字幕の削除をやり直す)', 'redo', {}, null);
+  await expectError('subtitle_remove (無い id は NOT_FOUND)', 'subtitle_remove', { subtitle_id: 999999 }, 'NOT_FOUND');
+  await expectError('subtitle_edit (無い id は NOT_FOUND)', 'subtitle_edit', { subtitle_id: 999999, text: 'x' }, 'NOT_FOUND');
+
+  // ---- タイトルと効果のツールが batch の中で使える ----
+  const bt0 = await histCount();
+  await expectOk('batch (タイトル + フェード + 字幕が undo 1 件)', 'batch', {
+    title: 'タイトルと効果のまとめ',
+    calls: [
+      { tool: 'title_add', arguments: { text: 'まとめ', style: 'center_big', track_id: v2, position: 70, duration: 2 } },
+      { tool: 'fade', arguments: { clip_id: first?.clip_id, side: 'out', duration: 0.2 } },
+      { tool: 'subtitle_add', arguments: { text: 'まとめ字幕', start: 20, duration: 1 } },
+    ],
+  }, null);
+  record('タイトルと効果のツールの batch は履歴を 1 件だけ増やす', (await histCount()) === bt0 + 1, `前=${bt0} 後=${await histCount()}`);
 
   // ---- 保存・未保存の終了 ----
   const saveDir = join(workDir, 'save');

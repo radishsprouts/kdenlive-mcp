@@ -10,7 +10,12 @@ set(kdenlive_SRCS
   aicontrol/timelinejson.cpp
   aicontrol/toolcore.cpp
   aicontrol/toolrunner.cpp
+  aicontrol/titlexml.cpp
   aicontrol/tools_bin.cpp
+  aicontrol/tools_effects.cpp
   aicontrol/tools_project.cpp
+  aicontrol/tools_subtitle.cpp
   aicontrol/tools_timeline.cpp
+  aicontrol/tools_title.cpp
+  aicontrol/tools_transition.cpp
   PARENT_SCOPE)

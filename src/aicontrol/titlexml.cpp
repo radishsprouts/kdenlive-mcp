@@ -1,0 +1,352 @@
+/*
+    SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+*/
+
+#include "titlexml.h"
+
+#include <QDomDocument>
+#include <QFont>
+#include <QFontDatabase>
+#include <QTextDocument>
+#include <QTextOption>
+#include <QtMath>
+#include <algorithm>
+#include <cmath>
+
+namespace AiControl {
+
+namespace {
+
+/** タイトルの色の書式 "r,g,b,a" */
+QString colorText(const QColor &c)
+{
+    return QStringLiteral("%1,%2,%3,%4").arg(c.red()).arg(c.green()).arg(c.blue()).arg(c.alpha());
+}
+
+/** スタイルごとの既定値を埋めた、実際に描く内容 */
+struct Resolved
+{
+    QString font;
+    int weight{700};
+    int fontSize{64};
+    bool italic{false};
+    bool underline{false};
+    int letterSpacing{0};
+    QColor color{255, 255, 255, 255};
+    QColor outlineColor{0, 0, 0, 255};
+    double outlineWidth{0.0};
+    bool shadow{true};
+    QColor shadowColor{0, 0, 0, 170};
+    int shadowBlur{6};
+    int shadowX{3};
+    int shadowY{3};
+    bool band{false};
+    QColor bandColor{0, 0, 0, 150};
+    QString align{QStringLiteral("left")};
+};
+
+int alignValue(const QString &align)
+{
+    if (align == QLatin1String("center")) {
+        return int(Qt::AlignHCenter);
+    }
+    if (align == QLatin1String("right")) {
+        return int(Qt::AlignRight);
+    }
+    return int(Qt::AlignLeft);
+}
+
+QSizeF measure(const QString &text, const QFont &font, int alignment)
+{
+    QTextDocument doc;
+    doc.setDocumentMargin(0);
+    doc.setDefaultFont(font);
+    QTextOption option;
+    option.setAlignment(Qt::Alignment(alignment));
+    doc.setDefaultTextOption(option);
+    doc.setPlainText(text);
+    // 折り返さない大きさ（いちばん広い行の幅）
+    return QSizeF(doc.idealWidth(), doc.size().height());
+}
+
+QDomElement textItem(QDomDocument &doc, const QString &text, const Resolved &r, int fontSize, double boxW, double boxH, double x, double y, int z)
+{
+    QDomElement item = doc.createElement(QStringLiteral("item"));
+    item.setAttribute(QStringLiteral("type"), QStringLiteral("QGraphicsTextItem"));
+    item.setAttribute(QStringLiteral("z-index"), z);
+    QDomElement pos = doc.createElement(QStringLiteral("position"));
+    pos.setAttribute(QStringLiteral("x"), QString::number(x));
+    pos.setAttribute(QStringLiteral("y"), QString::number(y));
+    QDomElement tr = doc.createElement(QStringLiteral("transform"));
+    tr.appendChild(doc.createTextNode(QStringLiteral("1,0,0,0,1,0,0,0,1")));
+    pos.appendChild(tr);
+    item.appendChild(pos);
+
+    QDomElement c = doc.createElement(QStringLiteral("content"));
+    c.setAttribute(QStringLiteral("font"), r.font);
+    c.setAttribute(QStringLiteral("font-weight"), r.weight);
+    c.setAttribute(QStringLiteral("font-pixel-size"), fontSize);
+    c.setAttribute(QStringLiteral("font-italic"), r.italic ? 1 : 0);
+    c.setAttribute(QStringLiteral("font-underline"), r.underline ? 1 : 0);
+    c.setAttribute(QStringLiteral("letter-spacing"), QString::number(r.letterSpacing));
+    c.setAttribute(QStringLiteral("box-width"), QString::number(boxW));
+    c.setAttribute(QStringLiteral("box-height"), QString::number(boxH));
+    c.setAttribute(QStringLiteral("tab-width"), QStringLiteral("80"));
+    c.setAttribute(QStringLiteral("font-color"), colorText(r.color));
+    if (r.outlineWidth > 0.0) {
+        c.setAttribute(QStringLiteral("font-outline"), QString::number(r.outlineWidth));
+        c.setAttribute(QStringLiteral("font-outline-color"), colorText(r.outlineColor));
+    }
+    c.setAttribute(QStringLiteral("alignment"), alignValue(r.align));
+    c.setAttribute(
+        QStringLiteral("shadow"),
+        QStringLiteral("%1;%2;%3;%4;%5").arg(r.shadow ? 1 : 0).arg(r.shadowColor.name(QColor::HexArgb)).arg(r.shadowBlur).arg(r.shadowX).arg(r.shadowY));
+    c.appendChild(doc.createTextNode(text));
+    item.appendChild(c);
+    return item;
+}
+
+QDomElement rectItem(QDomDocument &doc, double x, double y, double w, double h, const QColor &brush, int z, double radius = 0.0)
+{
+    QDomElement item = doc.createElement(QStringLiteral("item"));
+    item.setAttribute(QStringLiteral("type"), QStringLiteral("QGraphicsRectItem"));
+    item.setAttribute(QStringLiteral("z-index"), z);
+    QDomElement pos = doc.createElement(QStringLiteral("position"));
+    pos.setAttribute(QStringLiteral("x"), QString::number(x));
+    pos.setAttribute(QStringLiteral("y"), QString::number(y));
+    QDomElement tr = doc.createElement(QStringLiteral("transform"));
+    tr.appendChild(doc.createTextNode(QStringLiteral("1,0,0,0,1,0,0,0,1")));
+    pos.appendChild(tr);
+    item.appendChild(pos);
+
+    QDomElement c = doc.createElement(QStringLiteral("content"));
+    c.setAttribute(QStringLiteral("rect"), QStringLiteral("0,0,%1,%2").arg(w).arg(h));
+    c.setAttribute(QStringLiteral("pencolor"), QStringLiteral("0,0,0,0"));
+    c.setAttribute(QStringLiteral("penwidth"), 0);
+    c.setAttribute(QStringLiteral("brushcolor"), colorText(brush));
+    c.setAttribute(QStringLiteral("cornerRadius"), QString::number(radius));
+    item.appendChild(c);
+    return item;
+}
+
+} // namespace
+
+QString resolveTitleFont(const QString &requested)
+{
+    if (!requested.isEmpty()) {
+        return requested;
+    }
+    const QStringList candidates = {QStringLiteral("Noto Sans JP"), QStringLiteral("Yu Gothic UI"), QStringLiteral("Meiryo"), QStringLiteral("MS Gothic")};
+    const QStringList families = QFontDatabase::families();
+    for (const QString &name : candidates) {
+        if (families.contains(name, Qt::CaseInsensitive)) {
+            return name;
+        }
+    }
+    return candidates.first();
+}
+
+QString buildTitleXml(const TitleSpec &spec, int durationFrames, QString *usedFont, QString *error)
+{
+    auto fail = [&](const QString &message) {
+        if (error) {
+            *error = message;
+        }
+        return QString();
+    };
+    if (spec.text.trimmed().isEmpty()) {
+        return fail(QStringLiteral("text が空です"));
+    }
+    if (spec.width < 16 || spec.height < 16) {
+        return fail(QStringLiteral("プロジェクトの画面の大きさを読めませんでした"));
+    }
+    const QString style = spec.style.isEmpty() ? QStringLiteral("lower_third") : spec.style;
+    const double W = spec.width;
+    const double H = spec.height;
+    // 既定の大きさは 1080 行の画面を基準に、高さに比例させる
+    const double scale = H / 1080.0;
+
+    Resolved r;
+    r.font = resolveTitleFont(spec.font);
+    if (usedFont) {
+        *usedFont = r.font;
+    }
+    int baseSize = 64;
+    if (style == QLatin1String("center_big")) {
+        baseSize = 128;
+        r.outlineWidth = 4.0;
+        r.align = QStringLiteral("center");
+        r.shadowBlur = 8;
+        r.shadowX = 4;
+        r.shadowY = 4;
+    } else if (style == QLatin1String("caption_band")) {
+        baseSize = 52;
+        r.band = true;
+        r.bandColor = QColor(0, 0, 0, 170);
+        r.align = QStringLiteral("center");
+        r.shadow = false;
+    } else if (style == QLatin1String("lower_third")) {
+        baseSize = 64;
+        r.band = true;
+        r.bandColor = QColor(0, 0, 0, 150);
+        r.align = QStringLiteral("left");
+        r.outlineWidth = 2.0;
+    } else {
+        return fail(QStringLiteral("style は lower_third / center_big / caption_band のどれかにしてください"));
+    }
+    r.fontSize = int(std::lround(baseSize * scale));
+
+    if (spec.weight >= 0) {
+        r.weight = spec.weight;
+    }
+    if (spec.fontSize > 0) {
+        r.fontSize = spec.fontSize;
+    }
+    if (spec.italic >= 0) {
+        r.italic = spec.italic != 0;
+    }
+    if (spec.underline >= 0) {
+        r.underline = spec.underline != 0;
+    }
+    if (spec.letterSpacing > -1000) {
+        r.letterSpacing = spec.letterSpacing;
+    }
+    if (spec.color.isValid()) {
+        r.color = spec.color;
+    }
+    if (spec.outlineColor.isValid()) {
+        r.outlineColor = spec.outlineColor;
+    }
+    if (spec.outlineWidth >= 0.0) {
+        r.outlineWidth = spec.outlineWidth;
+    }
+    if (spec.shadow >= 0) {
+        r.shadow = spec.shadow != 0;
+    }
+    if (spec.shadowColor.isValid()) {
+        r.shadowColor = spec.shadowColor;
+    }
+    if (spec.shadowBlur >= 0) {
+        r.shadowBlur = spec.shadowBlur;
+    }
+    if (spec.shadowX > -1000) {
+        r.shadowX = spec.shadowX;
+    }
+    if (spec.shadowY > -1000) {
+        r.shadowY = spec.shadowY;
+    }
+    if (spec.band >= 0) {
+        r.band = spec.band != 0;
+    }
+    if (spec.bandColor.isValid()) {
+        r.bandColor = spec.bandColor;
+    }
+    if (!spec.align.isEmpty()) {
+        if (spec.align != QLatin1String("left") && spec.align != QLatin1String("center") && spec.align != QLatin1String("right")) {
+            return fail(QStringLiteral("align は left / center / right のどれかにしてください"));
+        }
+        r.align = spec.align;
+    }
+
+    QFont font(r.font);
+    font.setPixelSize(r.fontSize);
+    font.setWeight(QFont::Weight(r.weight));
+    font.setItalic(r.italic);
+    font.setUnderline(r.underline);
+    font.setLetterSpacing(QFont::AbsoluteSpacing, r.letterSpacing);
+    const QSizeF size = measure(spec.text, font, alignValue(r.align));
+    // 描画側の測り方との差で折り返さないよう、箱の幅へ少し余白を足す
+    const double boxW = std::ceil(size.width()) + 4.0;
+    const double boxH = std::ceil(size.height());
+
+    // 2 行目（lower_third の小さな文字）
+    Resolved sub = r;
+    double subW = 0.0;
+    double subH = 0.0;
+    int subSize = 0;
+    const bool hasSub = style == QLatin1String("lower_third") && !spec.subtext.trimmed().isEmpty();
+    if (hasSub) {
+        subSize = std::max(12, int(std::lround(r.fontSize * 0.56)));
+        sub.weight = 400;
+        sub.outlineWidth = 0.0;
+        sub.color = QColor(r.color.red(), r.color.green(), r.color.blue(), 220);
+        QFont subFont = font;
+        subFont.setPixelSize(subSize);
+        subFont.setWeight(QFont::Weight(400));
+        const QSizeF s = measure(spec.subtext, subFont, alignValue(r.align));
+        subW = std::ceil(s.width()) + 4.0;
+        subH = std::ceil(s.height());
+    }
+
+    const double pad = std::round(r.fontSize * 0.35);
+    const double gap = hasSub ? std::round(r.fontSize * 0.08) : 0.0;
+    const double blockW = std::max(boxW, subW);
+    const double blockH = boxH + (hasSub ? gap + subH : 0.0);
+
+    // 配置（文字ブロックの左上）
+    double x = 0.0;
+    double y = 0.0;
+    if (style == QLatin1String("lower_third")) {
+        x = std::round(W * 0.075) + pad + std::round(12 * scale);
+        y = std::round(H * 0.78) - blockH;
+    } else if (style == QLatin1String("center_big")) {
+        x = std::round((W - blockW) / 2.0);
+        y = std::round((H - blockH) / 2.0);
+    } else {
+        x = std::round((W - blockW) / 2.0);
+        y = std::round(H * 0.92) - blockH - pad;
+    }
+    if (spec.x > -100000) {
+        x = spec.x;
+    }
+    if (spec.y > -100000) {
+        y = spec.y;
+    }
+
+    QDomDocument doc;
+    QDomElement root = doc.createElement(QStringLiteral("kdenlivetitle"));
+    root.setAttribute(QStringLiteral("width"), spec.width);
+    root.setAttribute(QStringLiteral("height"), spec.height);
+    root.setAttribute(QStringLiteral("LC_NUMERIC"), QStringLiteral("C"));
+    root.setAttribute(QStringLiteral("duration"), durationFrames);
+    root.setAttribute(QStringLiteral("out"), durationFrames - 1);
+    doc.appendChild(root);
+
+    // 帯・アクセントの線（文字より下）
+    if (style == QLatin1String("caption_band") && r.band) {
+        // 画面いっぱいの幅の帯
+        const double bandH = blockH + pad * 2;
+        root.appendChild(rectItem(doc, 0, y - pad, W, bandH, r.bandColor, 0));
+    } else if (r.band) {
+        const double bandX = x - pad - (style == QLatin1String("lower_third") ? std::round(12 * scale) : 0.0);
+        const double bandW = blockW + pad * 2 + (style == QLatin1String("lower_third") ? std::round(12 * scale) : 0.0);
+        root.appendChild(rectItem(doc, bandX, y - pad, bandW, blockH + pad * 2, r.bandColor, 0, std::round(6 * scale)));
+    }
+    if (style == QLatin1String("lower_third")) {
+        // 左端のアクセントの縦線
+        const double barW = std::max(4.0, std::round(8 * scale));
+        root.appendChild(rectItem(doc, x - pad - std::round(12 * scale), y - pad, barW, blockH + pad * 2, QColor(255, 196, 0, 255), 1));
+    }
+
+    // 文字。揃えが center / right の時、箱の中で揃える（箱の幅は文字ブロックの幅）
+    const double textX = x + (r.align == QLatin1String("center") ? (blockW - boxW) / 2.0 : r.align == QLatin1String("right") ? (blockW - boxW) : 0.0);
+    root.appendChild(textItem(doc, spec.text, r, r.fontSize, boxW, boxH, textX, y, 2));
+    if (hasSub) {
+        const double subX = x + (r.align == QLatin1String("center") ? (blockW - subW) / 2.0 : r.align == QLatin1String("right") ? (blockW - subW) : 0.0);
+        root.appendChild(textItem(doc, spec.subtext, sub, subSize, subW, subH, subX, y + boxH + gap, 3));
+    }
+
+    const QString viewport = QStringLiteral("0,0,%1,%2").arg(spec.width).arg(spec.height);
+    QDomElement start = doc.createElement(QStringLiteral("startviewport"));
+    start.setAttribute(QStringLiteral("rect"), viewport);
+    root.appendChild(start);
+    QDomElement end = doc.createElement(QStringLiteral("endviewport"));
+    end.setAttribute(QStringLiteral("rect"), viewport);
+    root.appendChild(end);
+    QDomElement bg = doc.createElement(QStringLiteral("background"));
+    bg.setAttribute(QStringLiteral("color"), QStringLiteral("0,0,0,0"));
+    root.appendChild(bg);
+    return doc.toString();
+}
+
+} // namespace AiControl

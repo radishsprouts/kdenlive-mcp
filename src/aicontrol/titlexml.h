@@ -1,0 +1,58 @@
+/*
+    SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+*/
+
+#pragma once
+
+#include <QColor>
+#include <QString>
+
+/** @file
+ * タイトルクリップの xml（kdenlivetitle）を、文字とスタイルから組み立てる。title_add が使う。
+ * 書式はタイトラー（src/titler/titledocument.cpp の xmlItem）が書き出すものと同じ。
+ */
+
+namespace AiControl {
+
+/** タイトルの組み立ての入力。値が「未指定」の項目はスタイルの既定値で埋める */
+struct TitleSpec
+{
+    QString text;
+    /** 2 行目の小さな文字（lower_third だけ使う。空なら出さない） */
+    QString subtext;
+    /** lower_third / center_big / caption_band */
+    QString style{QStringLiteral("lower_third")};
+    int width{1920};
+    int height{1080};
+
+    QString font;      // 空なら Noto Sans JP（無ければ代わりの日本語フォント）
+    int weight{-1};    // QFont の太さ（400 標準、700 太字）。-1 でスタイルの既定（太字）
+    int fontSize{-1};  // ピクセル。-1 でスタイルの既定（高さに比例）
+    int italic{-1};    // -1 で既定（なし）
+    int underline{-1}; // -1 で既定（なし）
+    int letterSpacing{-1000};
+    QColor color;        // 無効ならスタイルの既定
+    QColor outlineColor; // 無効ならスタイルの既定
+    double outlineWidth{-1.0};
+    int shadow{-1}; // -1 でスタイルの既定、0 でなし、1 であり
+    QColor shadowColor;
+    int shadowBlur{-1};
+    int shadowX{-1000};
+    int shadowY{-1000};
+    int band{-1}; // 文字の後ろの帯。-1 でスタイルの既定、0 でなし、1 であり
+    QColor bandColor;
+    QString align;  // left / center / right。空でスタイルの既定
+    int x{-100000}; // 文字の左上の座標（画面の左上が 0,0）。未指定は自動
+    int y{-100000};
+};
+
+/** 日本語の既定フォントを選ぶ。Noto Sans JP があればそれ、無ければ Yu Gothic UI / Meiryo / MS Gothic の順。指定があればそれを返す（無くてもそのまま） */
+QString resolveTitleFont(const QString &requested);
+
+/**
+ * タイトルの xml を組み立てる。失敗したら空文字を返して error に理由を入れる。
+ * usedFont には実際に使うフォントの名前を入れる（任意）。
+ */
+QString buildTitleXml(const TitleSpec &spec, int durationFrames, QString *usedFont, QString *error);
+
+} // namespace AiControl
