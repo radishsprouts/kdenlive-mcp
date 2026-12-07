@@ -5,6 +5,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 */
 
 #include "mainwindow.h"
+#include "aicontrol/aicontrolserver.h"
 #include "assets/assetpanel.hpp"
 #include "audiomixer/mixermanager.hpp"
 #include "bin/clipcreator.hpp"
@@ -180,6 +181,8 @@ void MainWindow::init()
 
     // Handle communication with the renderer app
     new RenderServer(this);
+    // AI 制御の窓口（MCP サーバー）。画面には何も足さない
+    new AiControl::AiControlServer(this);
     QString defaultProfile = KdenliveSettings::default_profile();
 
     pCore->setCurrentProfile(defaultProfile.isEmpty() ? ProjectManager::getDefaultProjectFormat() : defaultProfile);
