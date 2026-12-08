@@ -352,6 +352,34 @@ ToolResult timelineCut(const QJsonObject &args)
     if (!needTime(args, QStringLiteral("position"), position, fail)) {
         return fail;
     }
+    if (argBool(args, QStringLiteral("all_tracks"), false)) {
+        // 位置にあるすべてのトラックのクリップを一度に切る（画面の「すべてのトラックを切る」と同じ）
+        if (position <= 0 || position >= tl->duration()) {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("切る位置はタイムラインの内側にしてください（0 〜 %1 フレーム）").arg(tl->duration()));
+        }
+        QList<int> before;
+        for (int id : tl->getItemsInRange(-1, position, position + 1, false)) {
+            if (tl->isClip(id) && tl->getClipPosition(id) < position && tl->getClipPosition(id) + tl->getClipPlaytime(id) > position) {
+                before.append(id);
+            }
+        }
+        if (before.isEmpty()) {
+            return ToolResult::fail(Code::NotFound, QStringLiteral("位置 %1 フレームに、切れるクリップがありません").arg(position));
+        }
+        if (!TimelineFunctions::requestClipCutAll(tl, position)) {
+            return ToolResult::fail(Code::Failed, QStringLiteral("切れませんでした。トラックがロックされている可能性があります"));
+        }
+        QJsonArray right;
+        for (int id : tl->getItemsInRange(-1, position, position + 1, false)) {
+            if (tl->isClip(id) && tl->getClipPosition(id) == position) {
+                right.append(timelineClipJson(*tl, id));
+            }
+        }
+        QJsonObject data;
+        data.insert(QStringLiteral("cut_count"), int(before.size()));
+        data.insert(QStringLiteral("right_clips"), right);
+        return ToolResult::ok(data, QStringLiteral("すべてのトラックの位置 %1 フレームを切りました").arg(position));
+    }
     int clipId = -1;
     int trackId = -1;
     if (hasIntArg(args, QStringLiteral("clip_id"))) {
@@ -458,12 +486,53 @@ ToolResult timelineSpeed(const QJsonObject &args)
     if (!isPlacedClip(tl, clipId)) {
         return clipNotFound(clipId);
     }
+    const TimeArg newDuration = readTime(args, QStringLiteral("duration"));
+    if (!newDuration.valid()) {
+        return ToolResult::fail(Code::BadArgument, newDuration.error);
+    }
+    {
+        // 色・画像・タイトルのように長さに制限が無い素材は、速度を変えられない（画面でも使えない）。理由を出し分ける
+        const auto binClip = pCore->projectItemModel()->getClipByBinID(tl->getClipBinId(clipId));
+        if (binClip && !binClip->hasLimitedDuration()) {
+            return ToolResult::fail(Code::BadArgument,
+                                    QStringLiteral("このクリップ（色・画像・タイトルなど、長さに制限が無い素材）は再生速度を変えられません。"
+                                                   "長さを変えたい時は timeline_trim を使ってください。速度を変えられるのは映像・音声の素材のクリップです"));
+        }
+    }
+    if (newDuration.present) {
+        // 長さを決め、速度は（指定が無ければ）その長さに収まる倍率にする。画面の Alt を押したままのリサイズと同じ
+        if (newDuration.frames <= 0) {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("duration は 0 より大きくしてください"));
+        }
+        const int curLen = tl->getClipPlaytime(clipId);
+        const double curSpeed = std::abs(tl->getClipSpeed(clipId));
+        const double target = args.value(QStringLiteral("speed")).isDouble() ? args.value(QStringLiteral("speed")).toDouble(0)
+                                                                             : curSpeed * double(curLen) / double(newDuration.frames);
+        if (!(target >= 0.05 && target <= 100.0)) {
+            return ToolResult::fail(
+                Code::BadArgument,
+                QStringLiteral("その長さにするには倍率 %1 が要りますが、0.05〜100 の範囲に収まりません。duration を変えてください").arg(target));
+        }
+        const bool fromEnd = argString(args, QStringLiteral("edge")) != QLatin1String("start");
+        const int got = tl->requestClipResizeAndTimeWarp(clipId, newDuration.frames, fromEnd, -1, true, target * 100.0);
+        if (got < 0) {
+            return ToolResult::fail(
+                Code::Failed,
+                QStringLiteral("長さと速度を同時に変えられませんでした。伸ばした先が他のクリップと重なる、またはロックされている可能性があります"));
+        }
+        QJsonObject data;
+        data.insert(QStringLiteral("speed"), target);
+        data.insert(QStringLiteral("clips"), groupJson(tl, clipId));
+        return ToolResult::ok(data, QStringLiteral("長さを %1 フレーム、速度を %2 倍にしました").arg(newDuration.frames).arg(target));
+    }
     const double speed = args.value(QStringLiteral("speed")).toDouble(0);
     if (!(speed >= 0.05 && speed <= 100.0)) {
         return ToolResult::fail(Code::BadArgument, QStringLiteral("speed は倍率で、0.05〜100 の数にしてください（2 なら 2 倍速、0.5 なら半分の速さ）"));
     }
     const bool pitch = argBool(args, QStringLiteral("pitch_compensation"), false);
-    const bool changeDuration = argBool(args, QStringLiteral("change_duration"), true);
+    // resize は change_duration と同じ意味（画面の「速度に合わせてクリップをリサイズする」）。両方あれば resize を使う
+    const bool changeDuration =
+        args.contains(QStringLiteral("resize")) ? argBool(args, QStringLiteral("resize"), true) : argBool(args, QStringLiteral("change_duration"), true);
     if (!tl->requestClipTimeWarp(clipId, speed * 100.0, pitch, changeDuration)) {
         return ToolResult::fail(
             Code::Failed, QStringLiteral("速度を変えられませんでした。伸ばした先が他のクリップと重なる、またはこの種類のクリップには使えない可能性があります"));
@@ -683,10 +752,13 @@ void registerTimelineTools(ToolRegistry &registry)
     {
         ToolDef d;
         d.name = QStringLiteral("timeline_cut");
-        d.description = QStringLiteral("クリップを指定した位置で 2 つに切る。clip_id か、track_id と位置のどちらかで対象を決める");
+        d.description = QStringLiteral("クリップを指定した位置で 2 つに切る。clip_id か、track_id と位置のどちらかで対象を決める。all_tracks: true "
+                                       "なら、位置にあるすべてのトラックのクリップを一度に切る");
         d.inputSchema = Schema::object(
             merge({{QStringLiteral("clip_id"), clipIdProp()},
-                   {QStringLiteral("track_id"), Schema::integer(QStringLiteral("clip_id の代わりに、このトラックの position にあるクリップを切る"))}},
+                   {QStringLiteral("track_id"), Schema::integer(QStringLiteral("clip_id の代わりに、このトラックの position にあるクリップを切る"))},
+                   {QStringLiteral("all_tracks"),
+                    Schema::boolean(QStringLiteral("true で、clip_id・track_id を使わず、position にあるすべてのトラックのクリップを切る。省略は false"))}},
                   timeProps(QStringLiteral("position"), QStringLiteral("切る位置（タイムライン上）"))));
         d.edits = true;
         d.undoTitle = QStringLiteral("クリップを切る");
@@ -709,13 +781,20 @@ void registerTimelineTools(ToolRegistry &registry)
     {
         ToolDef d;
         d.name = QStringLiteral("timeline_speed");
-        d.description = QStringLiteral("クリップの再生速度を変える（倍率）。速くすると短くなり、遅くすると長くなる");
-        d.inputSchema =
-            Schema::object({{QStringLiteral("clip_id"), clipIdProp()},
-                            {QStringLiteral("speed"), Schema::num(QStringLiteral("倍率。2 なら 2 倍速、0.5 なら半分の速さ（0.05〜100）"))},
-                            {QStringLiteral("pitch_compensation"), Schema::boolean(QStringLiteral("音の高さを保つ。省略は false"))},
-                            {QStringLiteral("change_duration"), Schema::boolean(QStringLiteral("速度に合わせてクリップの長さを変える。省略は true"))}},
-                           {QStringLiteral("clip_id"), QStringLiteral("speed")});
+        d.description = QStringLiteral(
+            "クリップの再生速度を変える（倍率）。速くすると短くなり、遅くすると長くなる。duration（秒。duration_frame も可）を付けると、"
+            "クリップの長さをその長さに合わせたうえで速度を決める（speed を省けば、その長さに収まる倍率にする。画面で Alt を押したままリサイズするのと同じ）");
+        QJsonObject speedProps = merge(
+            {{QStringLiteral("clip_id"), clipIdProp()},
+             {QStringLiteral("speed"), Schema::num(QStringLiteral("倍率。2 なら 2 倍速、0.5 なら半分の速さ（0.05〜100）。duration を付ける時は省略できる"))},
+             {QStringLiteral("pitch_compensation"), Schema::boolean(QStringLiteral("音の高さを保つ。省略は false"))},
+             {QStringLiteral("change_duration"), Schema::boolean(QStringLiteral("速度に合わせてクリップの長さを変える。省略は true"))},
+             {QStringLiteral("resize"),
+              Schema::boolean(QStringLiteral("change_duration と同じ（画面の「速度に合わせてリサイズ」）。false なら長さを保ち、使う素材の範囲が変わる"))},
+             {QStringLiteral("edge"), Schema::enumStr({QStringLiteral("end"), QStringLiteral("start")},
+                                                      QStringLiteral("duration を付ける時、どちら側を動かすか。省略は end（終わりを動かす）"))}},
+            timeProps(QStringLiteral("duration"), QStringLiteral("クリップの新しい長さ。speed と同時に長さを決める時に使う")));
+        d.inputSchema = Schema::object(speedProps, {QStringLiteral("clip_id")});
         d.edits = true;
         d.undoTitle = QStringLiteral("再生速度を変更");
         d.sync = timelineSpeed;

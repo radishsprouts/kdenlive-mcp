@@ -110,6 +110,7 @@ public:
     friend class KdenliveTests;
     friend class OtioExport;
     friend class OtioImport;
+    friend struct AiControlAccess; // AI 操作の窓口（src/aicontrol）がタイムリマップのために getClipPtr を呼ぶ
 
     bool isClosed{true};
     Q_PROPERTY(QString visibleSequenceName MEMBER m_visibleSequenceName NOTIFY visibleSequenceNameChanged)

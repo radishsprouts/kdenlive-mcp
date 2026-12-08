@@ -4,11 +4,17 @@
 
 #include "titlexml.h"
 
+#include <QDir>
 #include <QDomDocument>
+#include <QFile>
+#include <QFileInfo>
 #include <QFont>
 #include <QFontDatabase>
+#include <QImageReader>
+#include <QSvgRenderer>
 #include <QTextDocument>
 #include <QTextOption>
+#include <QTransform>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
@@ -43,6 +49,9 @@ struct Resolved
     bool band{false};
     QColor bandColor{0, 0, 0, 150};
     QString align{QStringLiteral("left")};
+    QString gradient;
+    QString typewriter;
+    double rotation{0.0};
 };
 
 int alignValue(const QString &align)
@@ -54,6 +63,26 @@ int alignValue(const QString &align)
         return int(Qt::AlignRight);
     }
     return int(Qt::AlignLeft);
+}
+
+/** (cx,cy) を中心に回転し、scale 倍する変換行列の文字列（"m11,m12,m13,m21,m22,m23,m31,m32,m33"） */
+QString transformText(double cx, double cy, double degrees, double scale)
+{
+    QTransform t;
+    t.translate(cx, cy);
+    t.rotate(degrees);
+    t.scale(scale, scale);
+    t.translate(-cx, -cy);
+    return QStringLiteral("%1,%2,%3,%4,%5,%6,%7,%8,%9")
+        .arg(t.m11())
+        .arg(t.m12())
+        .arg(t.m13())
+        .arg(t.m21())
+        .arg(t.m22())
+        .arg(t.m23())
+        .arg(t.m31())
+        .arg(t.m32())
+        .arg(t.m33());
 }
 
 QSizeF measure(const QString &text, const QFont &font, int alignment)
@@ -78,7 +107,12 @@ QDomElement textItem(QDomDocument &doc, const QString &text, const Resolved &r, 
     pos.setAttribute(QStringLiteral("x"), QString::number(x));
     pos.setAttribute(QStringLiteral("y"), QString::number(y));
     QDomElement tr = doc.createElement(QStringLiteral("transform"));
-    tr.appendChild(doc.createTextNode(QStringLiteral("1,0,0,0,1,0,0,0,1")));
+    if (std::abs(r.rotation) > 0.001) {
+        tr.setAttribute(QStringLiteral("rotation"), QStringLiteral("0,0,%1").arg(r.rotation));
+        tr.appendChild(doc.createTextNode(transformText(boxW / 2.0, boxH / 2.0, r.rotation, 1.0)));
+    } else {
+        tr.appendChild(doc.createTextNode(QStringLiteral("1,0,0,0,1,0,0,0,1")));
+    }
     pos.appendChild(tr);
     item.appendChild(pos);
 
@@ -96,6 +130,12 @@ QDomElement textItem(QDomDocument &doc, const QString &text, const Resolved &r, 
     if (r.outlineWidth > 0.0) {
         c.setAttribute(QStringLiteral("font-outline"), QString::number(r.outlineWidth));
         c.setAttribute(QStringLiteral("font-outline-color"), colorText(r.outlineColor));
+    }
+    if (!r.gradient.isEmpty()) {
+        c.setAttribute(QStringLiteral("gradient"), r.gradient);
+    }
+    if (!r.typewriter.isEmpty()) {
+        c.setAttribute(QStringLiteral("typewriter"), QStringLiteral("1;") + r.typewriter);
     }
     c.setAttribute(QStringLiteral("alignment"), alignValue(r.align));
     c.setAttribute(
@@ -129,6 +169,153 @@ QDomElement rectItem(QDomDocument &doc, double x, double y, double w, double h, 
     return item;
 }
 
+/** 図形・画像の 1 件。失敗したら空の要素を返して error に理由を入れる */
+QDomElement genericItem(QDomDocument &doc, const TitleItem &it, int z, QString *error)
+{
+    QDomElement item = doc.createElement(QStringLiteral("item"));
+    item.setAttribute(QStringLiteral("z-index"), z);
+    QDomElement pos = doc.createElement(QStringLiteral("position"));
+    pos.setAttribute(QStringLiteral("x"), QString::number(it.x));
+    pos.setAttribute(QStringLiteral("y"), QString::number(it.y));
+    QDomElement tr = doc.createElement(QStringLiteral("transform"));
+    QDomElement c = doc.createElement(QStringLiteral("content"));
+    double natW = it.w;
+    double natH = it.h;
+    double sx = 1.0;
+    double sy = 1.0;
+    if (it.type == QLatin1String("rect") || it.type == QLatin1String("ellipse")) {
+        item.setAttribute(QStringLiteral("type"),
+                          it.type == QLatin1String("rect") ? QStringLiteral("QGraphicsRectItem") : QStringLiteral("QGraphicsEllipseItem"));
+        c.setAttribute(QStringLiteral("rect"), QStringLiteral("0,0,%1,%2").arg(it.w).arg(it.h));
+        c.setAttribute(QStringLiteral("pencolor"), it.penColor.isValid() ? colorText(it.penColor) : QStringLiteral("0,0,0,0"));
+        c.setAttribute(QStringLiteral("penwidth"), QString::number(it.penColor.isValid() ? it.penWidth : 0.0));
+        c.setAttribute(QStringLiteral("brushcolor"), colorText(it.color));
+        if (!it.gradient.isEmpty()) {
+            c.setAttribute(QStringLiteral("gradient"), it.gradient);
+        }
+        if (it.type == QLatin1String("rect")) {
+            c.setAttribute(QStringLiteral("cornerRadius"), QString::number(it.radius));
+        }
+    } else if (it.type == QLatin1String("image") || it.type == QLatin1String("svg")) {
+        if (!QFileInfo::exists(it.url)) {
+            if (error) {
+                *error = QStringLiteral("画像ファイルがありません: %1").arg(it.url);
+            }
+            return QDomElement();
+        }
+        if (it.type == QLatin1String("image")) {
+            item.setAttribute(QStringLiteral("type"), QStringLiteral("QGraphicsPixmapItem"));
+            QImageReader reader(it.url);
+            const QSize size = reader.size();
+            if (!size.isValid() || size.isEmpty()) {
+                if (error) {
+                    *error = QStringLiteral("画像を読めません: %1").arg(it.url);
+                }
+                return QDomElement();
+            }
+            natW = size.width();
+            natH = size.height();
+        } else {
+            item.setAttribute(QStringLiteral("type"), QStringLiteral("QGraphicsSvgItem"));
+            QSvgRenderer renderer(it.url);
+            if (!renderer.isValid()) {
+                if (error) {
+                    *error = QStringLiteral("SVG を読めません: %1").arg(it.url);
+                }
+                return QDomElement();
+            }
+            natW = renderer.defaultSize().width();
+            natH = renderer.defaultSize().height();
+        }
+        c.setAttribute(QStringLiteral("url"), QDir::toNativeSeparators(QFileInfo(it.url).absoluteFilePath()));
+        // 大きさは変換行列の拡大で合わせる。片方だけ指定ならもう片方は縦横比を保つ
+        sx = natW > 0 ? it.w / natW : 1.0;
+        sy = natH > 0 ? it.h / natH : 1.0;
+    } else {
+        if (error) {
+            *error = QStringLiteral("items の type は rect / ellipse / image / svg のどれかにしてください");
+        }
+        return QDomElement();
+    }
+    // 変換: 中心回りの回転と、画像の拡大
+    QTransform t;
+    const double cx = (it.type == QLatin1String("image") || it.type == QLatin1String("svg")) ? natW * sx / 2.0 : it.w / 2.0;
+    const double cy = (it.type == QLatin1String("image") || it.type == QLatin1String("svg")) ? natH * sy / 2.0 : it.h / 2.0;
+    t.translate(cx, cy);
+    t.rotate(it.rotation);
+    t.translate(-cx, -cy);
+    t.scale(sx, sy);
+    if (std::abs(it.rotation) > 0.001) {
+        tr.setAttribute(QStringLiteral("rotation"), QStringLiteral("0,0,%1").arg(it.rotation));
+    }
+    tr.appendChild(doc.createTextNode(QStringLiteral("%1,%2,%3,%4,%5,%6,%7,%8,%9")
+                                          .arg(t.m11())
+                                          .arg(t.m12())
+                                          .arg(t.m13())
+                                          .arg(t.m21())
+                                          .arg(t.m22())
+                                          .arg(t.m23())
+                                          .arg(t.m31())
+                                          .arg(t.m32())
+                                          .arg(t.m33())));
+    pos.appendChild(tr);
+    item.appendChild(pos);
+    item.appendChild(c);
+    return item;
+}
+
+/** テンプレートの xml へ、%s を順に文字で置き換えて大きさと長さを合わせて返す */
+QString applyTemplate(const TitleSpec &spec, int durationFrames, QString *error)
+{
+    QDomDocument doc;
+    if (!doc.setContent(spec.templateXml)) {
+        if (error) {
+            *error = QStringLiteral("テンプレートの xml を読めません");
+        }
+        return QString();
+    }
+    QDomElement root = doc.documentElement();
+    if (root.tagName() != QLatin1String("kdenlivetitle")) {
+        if (error) {
+            *error = QStringLiteral("テンプレートが kdenlivetitle の xml ではありません");
+        }
+        return QString();
+    }
+    QStringList texts = spec.texts;
+    if (texts.isEmpty()) {
+        texts << spec.text;
+        if (!spec.subtext.isEmpty()) {
+            texts << spec.subtext;
+        }
+    }
+    int next = 0;
+    const QDomNodeList items = root.elementsByTagName(QStringLiteral("item"));
+    for (int i = 0; i < items.count(); ++i) {
+        QDomElement item = items.at(i).toElement();
+        if (item.attribute(QStringLiteral("type")) != QLatin1String("QGraphicsTextItem")) {
+            continue;
+        }
+        QDomElement content = item.firstChildElement(QStringLiteral("content"));
+        if (content.isNull()) {
+            continue;
+        }
+        for (QDomNode n = content.firstChild(); !n.isNull(); n = n.nextSibling()) {
+            if (n.isText()) {
+                QString value = n.nodeValue();
+                if (value.contains(QLatin1String("%s"))) {
+                    const QString replacement = next < texts.size() ? texts.at(next) : QString();
+                    ++next;
+                    value.replace(QLatin1String("%s"), replacement);
+                    n.setNodeValue(value);
+                }
+            }
+        }
+    }
+    root.setAttribute(QStringLiteral("duration"), durationFrames);
+    root.setAttribute(QStringLiteral("out"), durationFrames - 1);
+    return doc.toString();
+}
+
 } // namespace
 
 QString resolveTitleFont(const QString &requested)
@@ -154,6 +341,17 @@ QString buildTitleXml(const TitleSpec &spec, int durationFrames, QString *usedFo
         }
         return QString();
     };
+    if (!spec.templateXml.isEmpty()) {
+        QString tmplError;
+        const QString out = applyTemplate(spec, durationFrames, &tmplError);
+        if (out.isEmpty()) {
+            return fail(tmplError);
+        }
+        if (usedFont) {
+            *usedFont = QString();
+        }
+        return out;
+    }
     if (spec.text.trimmed().isEmpty()) {
         return fail(QStringLiteral("text が空です"));
     }
@@ -241,6 +439,9 @@ QString buildTitleXml(const TitleSpec &spec, int durationFrames, QString *usedFo
     if (spec.bandColor.isValid()) {
         r.bandColor = spec.bandColor;
     }
+    r.gradient = spec.gradient;
+    r.typewriter = spec.typewriter;
+    r.rotation = spec.rotation;
     if (!spec.align.isEmpty()) {
         if (spec.align != QLatin1String("left") && spec.align != QLatin1String("center") && spec.align != QLatin1String("right")) {
             return fail(QStringLiteral("align は left / center / right のどれかにしてください"));
@@ -269,6 +470,8 @@ QString buildTitleXml(const TitleSpec &spec, int durationFrames, QString *usedFo
         subSize = std::max(12, int(std::lround(r.fontSize * 0.56)));
         sub.weight = 400;
         sub.outlineWidth = 0.0;
+        sub.gradient.clear();
+        sub.rotation = 0.0;
         sub.color = QColor(r.color.red(), r.color.green(), r.color.blue(), 220);
         QFont subFont = font;
         subFont.setPixelSize(subSize);
@@ -328,6 +531,17 @@ QString buildTitleXml(const TitleSpec &spec, int durationFrames, QString *usedFo
         root.appendChild(rectItem(doc, x - pad - std::round(12 * scale), y - pad, barW, blockH + pad * 2, QColor(255, 196, 0, 255), 1));
     }
 
+    // 追加の図形・画像（帯の上・文字の下）
+    int itemZ = 1;
+    for (const TitleItem &ti : spec.items) {
+        QString itemError;
+        QDomElement el = genericItem(doc, ti, itemZ, &itemError);
+        if (el.isNull()) {
+            return fail(itemError);
+        }
+        root.appendChild(el);
+    }
+
     // 文字。揃えが center / right の時、箱の中で揃える（箱の幅は文字ブロックの幅）
     const double textX = x + (r.align == QLatin1String("center") ? (blockW - boxW) / 2.0 : r.align == QLatin1String("right") ? (blockW - boxW) : 0.0);
     root.appendChild(textItem(doc, spec.text, r, r.fontSize, boxW, boxH, textX, y, 2));
@@ -338,10 +552,10 @@ QString buildTitleXml(const TitleSpec &spec, int durationFrames, QString *usedFo
 
     const QString viewport = QStringLiteral("0,0,%1,%2").arg(spec.width).arg(spec.height);
     QDomElement start = doc.createElement(QStringLiteral("startviewport"));
-    start.setAttribute(QStringLiteral("rect"), viewport);
+    start.setAttribute(QStringLiteral("rect"), spec.viewStart.isEmpty() ? viewport : spec.viewStart);
     root.appendChild(start);
     QDomElement end = doc.createElement(QStringLiteral("endviewport"));
-    end.setAttribute(QStringLiteral("rect"), viewport);
+    end.setAttribute(QStringLiteral("rect"), spec.viewEnd.isEmpty() ? viewport : spec.viewEnd);
     root.appendChild(end);
     QDomElement bg = doc.createElement(QStringLiteral("background"));
     bg.setAttribute(QStringLiteral("color"), QStringLiteral("0,0,0,0"));

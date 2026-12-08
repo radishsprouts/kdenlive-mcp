@@ -14,6 +14,15 @@ set(kdenlive_SRCS
   aicontrol/tools_analysis.cpp
   aicontrol/tools_bin.cpp
   aicontrol/tools_effects.cpp
+  aicontrol/tools_extra_timeline.cpp
+  aicontrol/tools_extra_project.cpp
+  aicontrol/tools_extra_bin.cpp
+  aicontrol/tools_extra_transition.cpp
+  aicontrol/tools_extra_effects.cpp
+  aicontrol/tools_extra_marker.cpp
+  aicontrol/tools_extra_subtitle.cpp
+  aicontrol/tools_extra_media.cpp
+  aicontrol/tools_extra_misc.cpp
   aicontrol/tools_frame.cpp
   aicontrol/tools_project.cpp
   aicontrol/tools_qc.cpp

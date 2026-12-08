@@ -253,6 +253,15 @@ async function main() {
     // 解析と文字起こし
     'media_probe', 'analyze_silence', 'analyze_speech', 'analyze_scenes', 'analyze_loudness', 'transcribe', 'transcribe_wait', 'analysis_wait',
     'analysis_abort', 'audio_duck',
+    // 追加のツール
+    'action_list', 'action_trigger', 'project_set_profile', 'project_set_proxy', 'project_notes', 'sequence_create', 'sequence_list', 'sequence_open',
+    'bin_folder_add', 'bin_rename', 'media_delete', 'media_set_property', 'media_proxy', 'media_transcode', 'media_cut_to_file', 'media_add_slideshow',
+    'media_add_generator', 'media_stabilize', 'media_job_wait', 'mask_object', 'audio_align',
+    'timeline_ripple_trim', 'timeline_slip', 'timeline_roll', 'timeline_time_remap', 'timeline_insert_zone', 'timeline_extract_zone', 'timeline_space',
+    'timeline_split_av', 'timeline_enable', 'timeline_group', 'timeline_copy', 'timeline_paste', 'track_delete', 'track_move', 'track_set', 'audio_pan',
+    'mix_set', 'mix_remove', 'transition_list', 'transition_set', 'effect_catalog', 'effect_keyframes', 'effect_move', 'effect_enable', 'effect_copy',
+    'effect_save_custom', 'effect_track_motion', 'title_edit', 'subtitle_export', 'subtitle_layer', 'subtitle_move', 'subtitle_split',
+    'marker_list', 'marker_add', 'marker_edit', 'marker_remove', 'marker_import', 'marker_export', 'monitor_zone', 'frame_export', 'render_preset_save',
   ];
   {
     const r = await rpc('tools/list', {}, { token });
@@ -975,7 +984,8 @@ async function main() {
   const histEnd = await histCount();
   await expectError('audio_duck (検査で失敗したら履歴は増えない)', 'audio_duck', { clip_id: bgmClipId, speech: [{ start: 1, end: 2 }], duck_db: 6 }, 'BAD_ARGUMENT');
   record('audio_duck が失敗しても履歴は増えない', (await histCount()) === histEnd, `前=${histEnd} 後=${await histCount()}`);
-  await expectOk('project_save (解析と文字起こしのプロジェクトを保存)', 'project_save', { path: join(saveDir, 'smoke-w6.kdenlive') }, null);
+  await work6b({ workDir, histCount });
+  await expectOk('project_save (追加のツールのプロジェクトを保存)', 'project_save', { path: join(saveDir, 'smoke-w6.kdenlive') }, null);
 
   if (!keep) {
     await expectOk('app_quit (保存後は終了)', 'app_quit', {}, null);
@@ -1003,3 +1013,417 @@ main().catch((e) => {
   console.error(e);
   process.exit(3);
 });
+
+// ================= 追加のツール: 画面の操作に対応するツール =================
+// 新しいプロジェクトを作って、足した約 60 本を 1 本ずつ動かす。結果の見た目の確認用に、画像を workDir/w6b-* へ書き出す。
+async function work6b({ workDir, histCount }) {
+  console.log('\n--- 追加のツール ---');
+  const fps = 30;
+  const f = (sec) => Math.round(sec * fps);
+  const state = async () => (await call('timeline_state')).data;
+  const allClips = async () => (await state()).tracks.flatMap((t) => (t.clips ?? []).map((c) => ({ ...c, track_id: t.track_id })));
+  const clipById = async (id) => (await allClips()).find((c) => c.clip_id === id);
+  const trackById = async (id) => ((await call('track_list', {})).data.tracks ?? []).find((t) => t.track_id === id);
+  const sh = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8' });
+  const out = (name) => join(workDir, `w6b-${name}`);
+
+  // ---- 準備 ----
+  await expectOk('project_new 1280x720 30fps (追加のツール)', 'project_new', { width: 1280, height: 720, fps: 30, force: true }, (d) =>
+    Math.round(d.fps) === 30 ? null : JSON.stringify(d));
+  const media = makeMedia(workDir);
+  const imp = await expectOk('media_import (6b の素材)', 'media_import', { paths: [media.video, media.audio] }, (d) =>
+    d.clips?.length === 2 && d.clips.every((c) => c.ready) ? null : JSON.stringify(d).slice(0, 300));
+  const av = imp.data.clips?.find((c) => c.type === 'av') ?? imp.data.clips?.[0];
+  const au = imp.data.clips?.find((c) => c.type === 'audio') ?? imp.data.clips?.[1];
+  const tracks0 = (await call('track_list', {})).data.tracks ?? [];
+  const v1 = tracks0.find((t) => t.type === 'video')?.track_id;
+  const a1 = tracks0.find((t) => t.type === 'audio')?.track_id;
+  const v2 = (await call('track_add', { type: 'video', name: 'b-V2' })).data.track_id;
+  const a2 = (await call('track_add', { type: 'audio', name: 'b-A2' })).data.track_id;
+  const ins = await expectOk('timeline_insert (6b の映像+音声。0 秒から 6 秒)', 'timeline_insert', { bin_id: av.bin_id, track_id: v1, position: 0 }, null);
+  const vClip = ins.data.clips?.find((c) => c.track_id === v1) ?? ins.data.clips?.[0];
+  const aClip = ins.data.clips?.find((c) => c.track_id !== v1);
+  const col = await call('media_add_color', { color: '#c04020', duration: 2, name: 'b-color' });
+  await call('media_job_wait', { timeout_seconds: 30 }); // 作ったばかりの色素材の読み込みを待つ
+  const colIns = await expectOk('timeline_insert (6b の色。6 秒に置く)', 'timeline_insert', { bin_id: col.data.bin_id, track_id: v1, position: 6 }, null);
+  const colClip = colIns.data.clips?.[0];
+
+  // ---- action_list / action_trigger ----
+  const zoomList = await expectOk('action_list (zoom で絞る)', 'action_list', { filter: 'zoom', limit: 30 }, (d) =>
+    Array.isArray(d.actions) && d.actions.length > 0 && d.returned === d.actions.length ? null : JSON.stringify(d).slice(0, 300));
+  const quitList = await expectOk('action_list (file_quit は blocked)', 'action_list', { filter: 'file_quit' }, (d) =>
+    d.actions?.some((a) => a.name === 'file_quit' && a.blocked === true) ? null : JSON.stringify(d).slice(0, 300));
+  void quitList;
+  await expectError('action_trigger (壊す操作 file_quit は断る)', 'action_trigger', { name: 'file_quit' }, 'FAILED');
+  await expectError('action_trigger (無い名前は NOT_FOUND)', 'action_trigger', { name: 'no_such_action_zzz' }, 'NOT_FOUND');
+  const zoomAction = (zoomList.data.actions ?? []).find((a) => a.enabled && !a.blocked && a.opens_dialog !== 'likely');
+  if (zoomAction) {
+    await expectOk(`action_trigger (${zoomAction.name} を実行)`, 'action_trigger', { name: zoomAction.name }, (d) => (d.name === zoomAction.name ? null : JSON.stringify(d)));
+  } else {
+    record('action_trigger (使える zoom 操作が見つからない)', false, JSON.stringify((zoomList.data.actions ?? []).slice(0, 3)));
+  }
+
+  // ---- プロジェクト: メモ・プロキシ設定 ----
+  await expectOk('project_notes (書く)', 'project_notes', { text: '一行目\n二行目' }, null);
+  await expectOk('project_notes (読む)', 'project_notes', {}, (d) => (String(d.text ?? '').includes('二行目') ? null : JSON.stringify(d)));
+  await expectOk('project_notes (追記)', 'project_notes', { text: '三行目', mode: 'append' }, null);
+  await expectOk('project_notes (追記の結果)', 'project_notes', {}, (d) => (/一行目[\s\S]*二行目[\s\S]*三行目/.test(String(d.text ?? '')) ? null : JSON.stringify(d)));
+  await expectOk('project_set_proxy (今の設定を読む)', 'project_set_proxy', {}, null);
+  await expectOk('project_set_proxy (有効にする・横 320)', 'project_set_proxy', { enabled: true, resize: 320, generate_video: false }, null);
+
+  // ---- ビン: フォルダ・名前・プロパティ ----
+  const folder = await expectOk('bin_folder_add', 'bin_folder_add', { name: 'b-folder' }, (d) => (d.bin_id ? null : JSON.stringify(d)));
+  await expectOk('bin_rename (フォルダ)', 'bin_rename', { bin_id: folder.data.bin_id, name: 'b-folder-2' }, null);
+  await expectOk('bin_rename (素材)', 'bin_rename', { bin_id: au.bin_id, name: 'b-audio-renamed' }, null);
+  await expectError('bin_rename (無い bin_id は NOT_FOUND)', 'bin_rename', { bin_id: '99999', name: 'x' }, 'NOT_FOUND');
+  await expectOk('media_set_property (読む)', 'media_set_property', { bin_id: av.bin_id }, (d) => (d.current ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('media_set_property (回転 90 と縦横比)', 'media_set_property', { bin_id: av.bin_id, rotate: 90, aspect_ratio: { num: 16, den: 9 } }, (d) =>
+    d.applied ? null : JSON.stringify(d).slice(0, 200));
+  await expectOk('media_set_property (null で元に戻す)', 'media_set_property', { bin_id: av.bin_id, rotate: null, aspect_ratio: null }, null);
+  await expectError('media_set_property (回転 45 は拒否)', 'media_set_property', { bin_id: av.bin_id, rotate: 45 }, 'BAD_ARGUMENT');
+
+  // ---- 素材を作る: スライドショー・ジェネレーター ----
+  const imgDir = out('images');
+  mkdirSync(imgDir, { recursive: true });
+  execFileSync(ffmpeg, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=1', '-frames:v', '3', join(imgDir, 'img%02d.jpg')], { stdio: 'inherit' });
+  const slide = await expectOk('media_add_slideshow (3 枚・1 枚 2 秒)', 'media_add_slideshow', { folder: imgDir, duration_per_image: 2, name: 'b-slide' }, (d) =>
+    d.bin_id && d.images === 3 && d.ready !== false ? null : JSON.stringify(d).slice(0, 300));
+  record('media_add_slideshow の長さは 6 秒', near((slide.data.duration_frame ?? 0) / fps, 6, 0.1), `duration_frame=${slide.data.duration_frame}`);
+  await expectError('media_add_slideshow (画像の無いフォルダ)', 'media_add_slideshow', { folder: workDir, extension: 'zzz' }, 'NOT_FOUND');
+  const cd = await expectOk('media_add_generator countdown (3 秒・音あり)', 'media_add_generator', { kind: 'countdown', duration: 3, sound: '2pop', name: 'b-count' }, (d) =>
+    d.bin_id && d.ready !== false ? null : JSON.stringify(d).slice(0, 300));
+  await expectOk('media_add_generator noise', 'media_add_generator', { kind: 'noise', duration: 2, name: 'b-noise' }, (d) => (d.bin_id ? null : JSON.stringify(d).slice(0, 300)));
+  await expectOk('media_add_generator color_bars', 'media_add_generator', { kind: 'color_bars', duration: 2, name: 'b-bars' }, (d) => (d.bin_id ? null : JSON.stringify(d).slice(0, 300)));
+  const gtext = await expectOk('media_add_generator text', 'media_add_generator', { kind: 'text', text: '生成テキスト', duration: 2, name: 'b-gentext', color: '#ffee00' }, (d) =>
+    d.bin_id ? null : JSON.stringify(d).slice(0, 300));
+  await expectError('media_add_generator (kind 不正)', 'media_add_generator', { kind: 'zzz' }, 'BAD_ARGUMENT');
+  await expectError('media_add_generator (text の文字が空)', 'media_add_generator', { kind: 'text', text: '' }, 'BAD_ARGUMENT');
+  await expectOk('timeline_insert (カウントダウンを v2 の 10 秒に)', 'timeline_insert', { bin_id: cd.data.bin_id, track_id: v2, position: 10, mode: 'video' }, null);
+  void gtext;
+
+  // ---- タイムライン編集 ----
+  const h0 = await histCount();
+  await expectOk('timeline_ripple_trim (尻を 4 秒へ)', 'timeline_ripple_trim', { clip_id: vClip.clip_id, edge: 'end', duration: 4 }, null);
+  const c1 = await clipById(vClip.clip_id);
+  const c2 = await clipById(colClip.clip_id);
+  record('timeline_ripple_trim: 長さ 4 秒・後ろが詰まる', c1?.duration_frame === f(4) && c2?.position_frame === f(4), `長さ=${c1?.duration_frame} 後ろ=${c2?.position_frame}`);
+  record('timeline_ripple_trim は履歴を 1 件だけ増やす', (await histCount()) === h0 + 1, `前=${h0} 後=${await histCount()}`);
+  await expectError('timeline_ripple_trim (長さ 0 は拒否)', 'timeline_ripple_trim', { clip_id: vClip.clip_id, edge: 'end', duration: 0 });
+  await expectError('timeline_ripple_trim (無いクリップは NOT_FOUND)', 'timeline_ripple_trim', { clip_id: 999999, edge: 'end', duration: 1 }, 'NOT_FOUND');
+  const srcIn0 = (await clipById(vClip.clip_id))?.source_in_frame;
+  await expectOk('timeline_slip (素材の中身を 1 秒先へ)', 'timeline_slip', { clip_id: vClip.clip_id, offset: 1 }, null);
+  const c3 = await clipById(vClip.clip_id);
+  record('timeline_slip: 使う区間だけ 30 フレーム進む', c3?.source_in_frame === srcIn0 + 30 && c3?.duration_frame === f(4) && c3?.position_frame === 0,
+    `in=${srcIn0}→${c3?.source_in_frame} 長さ=${c3?.duration_frame} 位置=${c3?.position_frame}`);
+  await expectError('timeline_slip (素材の終わりを超える量は拒否)', 'timeline_slip', { clip_id: vClip.clip_id, offset: 100 });
+  await expectOk('timeline_roll (境目を 4.5 秒へ)', 'timeline_roll', { clip_id: vClip.clip_id, at: 4.5 }, null);
+  const c4 = await clipById(vClip.clip_id);
+  const c5 = await clipById(colClip.clip_id);
+  record('timeline_roll: 左の尻と右の頭が動く', c4?.duration_frame === f(4.5) && c5?.position_frame === f(4.5), `左の長さ=${c4?.duration_frame} 右の位置=${c5?.position_frame}`);
+
+  // タイムリマップ（v2 の映像だけのクリップ）
+  const rIns = await expectOk('timeline_insert (リマップ用の映像を v2 の 0 秒に)', 'timeline_insert', { bin_id: av.bin_id, track_id: v2, position: 0, mode: 'video' }, null);
+  const rClip = rIns.data.clips?.[0];
+  await expectOk('timeline_time_remap (2 秒かけて 1 秒進み、1 秒で 3 秒進む)', 'timeline_time_remap', {
+    clip_id: rClip.clip_id, keyframes: [{ at: 0, source: 0 }, { at: 2, source: 1 }, { at: 3, source: 4 }],
+  }, null);
+  const r1 = await clipById(rClip.clip_id);
+  record('timeline_time_remap: クリップの長さが最後のキーフレームの 3 秒', r1?.duration_frame === f(3), `長さ=${r1?.duration_frame}`);
+  await expectOk('timeline_time_remap (enabled=false で外す)', 'timeline_time_remap', { clip_id: rClip.clip_id, enabled: false }, null);
+
+  // timeline_speed の resize・timeline_cut の all_tracks
+  const rBefore = (await clipById(rClip.clip_id))?.duration_frame;
+  await expectOk('timeline_speed (素材のクリップで resize=true、長さが速度に合う)', 'timeline_speed', { clip_id: rClip.clip_id, speed: 2, resize: true }, null);
+  const rAfter = (await clipById(rClip.clip_id))?.duration_frame;
+  record('timeline_speed resize: 2 倍速で長さがほぼ半分', Math.abs(rAfter - rBefore / 2) <= 1, `前=${rBefore} 後=${rAfter}`);
+  await expectError('timeline_speed (長さの決まらないカラークリップは理由つきで拒否)', 'timeline_speed', { clip_id: colClip.clip_id, speed: 2, resize: true }, 'BAD_ARGUMENT');
+  await expectOk('timeline_cut (all_tracks=true で全トラックを同じ位置で切る)', 'timeline_cut', { clip_id: vClip.clip_id, position: 2, all_tracks: true }, (d) =>
+    d.right_clips?.length >= 2 ? null : `右側 ${d.right_clips?.length} 件`);
+
+  // 3 点編集・抜き取り・空白
+  const before3 = (await allClips()).length;
+  await expectOk('timeline_insert_zone (素材の 1〜2 秒を v1 の 12 秒へ上書き)', 'timeline_insert_zone', {
+    bin_id: av.bin_id, track_ids: [v1], position: 12, in: 1, out: 2, overwrite: true,
+  }, null);
+  record('timeline_insert_zone: クリップが 1 つ増える', (await allClips()).length === before3 + 1, `前=${before3} 後=${(await allClips()).length}`);
+  await expectOk('timeline_extract_zone (v1 の 12〜13 秒を持ち上げる)', 'timeline_extract_zone', { track_ids: [v1], in: 12, out: 13, lift_only: true }, null);
+  record('timeline_extract_zone: 12 秒のクリップが無くなる', !(await allClips()).some((c) => c.track_id === v1 && c.position_frame === f(12)), '');
+  await expectOk('timeline_space (insert: 20 秒に 1 秒の空白)', 'timeline_space', { action: 'insert', position: 20, duration: 1 }, null);
+  await expectOk('timeline_space (remove: 20 秒の空白を 1 秒削る)', 'timeline_space', { action: 'remove', track_ids: [v1], position: 20, duration: 1 }, null);
+  await expectError('timeline_space (action 不正)', 'timeline_space', { action: 'zzz' }, 'BAD_ARGUMENT');
+
+  // 無効化・グループ・コピー・貼り付け
+  await expectOk('timeline_enable (無効にする)', 'timeline_enable', { clip_id: c5?.clip_id, enabled: false }, null);
+  await expectOk('timeline_enable (有効に戻す)', 'timeline_enable', { clip_id: c5?.clip_id, enabled: true }, null);
+  const grp = await expectOk('timeline_group (group)', 'timeline_group', { action: 'group', clip_ids: [vClip.clip_id, colClip.clip_id] }, (d) =>
+    d.group_id !== undefined ? null : JSON.stringify(d).slice(0, 200));
+  void grp;
+  record('timeline_group: grouped_with が出る', ((await clipById(colClip.clip_id))?.grouped_with ?? []).includes(vClip.clip_id), '');
+  await expectOk('timeline_group (ungroup)', 'timeline_group', { action: 'ungroup', clip_id: colClip.clip_id }, null);
+  const cp = await expectOk('timeline_copy', 'timeline_copy', { clip_id: colClip.clip_id }, (d) => (d.copy_id ? null : JSON.stringify(d)));
+  const beforePaste = (await allClips()).length;
+  await expectOk('timeline_paste (v2 の 30 秒へ)', 'timeline_paste', { copy_id: cp.data.copy_id, track_id: v2, position: 30 }, null);
+  record('timeline_paste: クリップが増える', (await allClips()).length > beforePaste, `前=${beforePaste} 後=${(await allClips()).length}`);
+  await expectError('timeline_paste (無い copy_id は NOT_FOUND)', 'timeline_paste', { copy_id: 'no-such', track_id: v2, position: 40 }, 'NOT_FOUND');
+
+  // 映像と音声の分け
+  const sIns = await expectOk('timeline_insert (分け用の映像を v2 の 40 秒に)', 'timeline_insert', { bin_id: av.bin_id, track_id: v2, position: 40, mode: 'video' }, null);
+  const sClip = sIns.data.clips?.[0];
+  void sClip;
+  const sAIns = await expectOk('timeline_insert (分け用の映像+音声を v1 の 50 秒に)', 'timeline_insert', { bin_id: av.bin_id, track_id: v1, position: 50 }, null);
+  const sV = sAIns.data.clips?.find((c) => c.track_id === v1) ?? sAIns.data.clips?.[0];
+  await expectOk('timeline_split_av (video_only)', 'timeline_split_av', { clip_id: sV.clip_id, mode: 'video_only' }, null);
+  await expectOk('timeline_split_av (audio_only)', 'timeline_split_av', { clip_id: sV.clip_id, mode: 'audio_only' }, null);
+  await expectError('timeline_split_av (mode 不正)', 'timeline_split_av', { clip_id: sV.clip_id, mode: 'zzz' }, 'BAD_ARGUMENT');
+
+  // トラック
+  await expectOk('track_set (名前とロック)', 'track_set', { track_id: v2, name: 'b-V2-renamed', locked: true }, null);
+  const tr = await trackById(v2);
+  record('track_set: 名前とロックが反映される', tr?.name === 'b-V2-renamed' && tr?.locked === true, JSON.stringify(tr));
+  await expectOk('track_set (ロック解除)', 'track_set', { track_id: v2, locked: false }, null);
+  await expectOk('track_set (effects_enabled=false)', 'track_set', { track_id: v2, effects_enabled: false }, null);
+  await expectOk('track_set (effects_enabled=true)', 'track_set', { track_id: v2, effects_enabled: true }, null);
+  await expectOk('track_move (v2 を下へ)', 'track_move', { track_id: v2, direction: 'down' }, null);
+  await expectError('track_delete (クリップがあれば force が要る)', 'track_delete', { track_id: v2 });
+  const a3 = (await call('track_add', { type: 'audio', name: 'b-A3-del' })).data.track_id;
+  await expectOk('track_delete (空のトラック)', 'track_delete', { track_id: a3 }, null);
+  record('track_delete: トラックが無くなる', !(await trackById(a3)), '');
+
+  // ---- トランジション・ミックス ----
+  await expectOk('transition_list (composition)', 'transition_list', { kind: 'composition', limit: 20 }, (d) =>
+    d.transitions?.length > 0 ? null : JSON.stringify(d).slice(0, 200));
+  await expectOk('transition_list (audio_mix・パラメーター付き)', 'transition_list', { kind: 'audio_mix', params: true }, (d) => (d.count > 0 ? null : JSON.stringify(d).slice(0, 200)));
+  const cmp = await expectOk('transition_add composition (v1 の上に重ねる)', 'transition_add', { kind: 'composition', track_id: v2, type: 'dissolve', position: 0.5, duration: 1 }, null);
+  const cmpId = cmp.data.composition_id ?? cmp.data.composition?.composition_id ?? cmp.data.id;
+  if (cmpId !== undefined) {
+    await expectOk('transition_set (種類を wipe へ)', 'transition_set', { composition_id: cmpId, type: 'wipe' }, (d) => (d.composition ? null : JSON.stringify(d).slice(0, 200)));
+    await expectError('transition_set (無い composition_id は NOT_FOUND)', 'transition_set', { composition_id: 999999, type: 'wipe' }, 'NOT_FOUND');
+  } else {
+    record('transition_set (composition_id が transition_add の結果から取れない)', false, JSON.stringify(cmp.data).slice(0, 300));
+  }
+  // ミックス: v1 の隣り合う 2 つのクリップ（0 秒の映像と、切ってできた右側）
+  const vClips = (await allClips()).filter((c) => c.track_id === v1).sort((a, b) => a.position_frame - b.position_frame);
+  const mixLeft = vClips[0];
+  const mixAdd = await expectOk('transition_add mix (隣り合うクリップの間)', 'transition_add', { kind: 'mix', clip_id: mixLeft?.clip_id, side: 'end', duration: 0.25 }, null);
+  if (!mixAdd.isError) {
+    await expectOk('mix_set (長さと寄せ方)', 'mix_set', { clip_id: mixLeft.clip_id, duration: 0.2, alignment: 'center' }, (d) => (d.mix ? null : JSON.stringify(d).slice(0, 200)));
+    await expectOk('mix_remove', 'mix_remove', { clip_id: mixLeft.clip_id }, null);
+    await expectError('mix_remove (ミックスが無ければ拒否)', 'mix_remove', { clip_id: mixLeft.clip_id });
+  }
+  await expectError('mix_set (無いクリップは NOT_FOUND)', 'mix_set', { clip_id: 999999, duration: 0.2 }, 'NOT_FOUND');
+
+  // ---- エフェクト ----
+  await expectOk('effect_catalog (blur で絞る)', 'effect_catalog', { query: 'blur', limit: 5 }, (d) => (d.effects?.length > 0 ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('effect_catalog (brightness の完全な定義)', 'effect_catalog', { effect_id: 'brightness' }, (d) => (d.effect?.params?.length > 0 ? null : JSON.stringify(d).slice(0, 300)));
+  await expectError('effect_catalog (無い effect_id は NOT_FOUND)', 'effect_catalog', { effect_id: 'no-such-effect' }, 'NOT_FOUND');
+  const fx1 = await expectOk('effect_add (brightness)', 'effect_add', { clip_id: vClip.clip_id, effect_id: 'brightness' }, null);
+  void fx1;
+  const fx2 = await expectOk('effect_add (fade_from_black 以外の 2 つ目: contrast)', 'effect_add', { clip_id: vClip.clip_id, effect_id: 'lift_gamma_gain' }, null);
+  void fx2;
+  const fxList = await call('effect_list', { clip_id: vClip.clip_id });
+  const idxBright = (fxList.data.effects ?? []).findIndex((e) => e.effect_id === 'brightness');
+  const kfSet = await expectOk('effect_keyframes (set で 2 点)', 'effect_keyframes', {
+    clip_id: vClip.clip_id, index: idxBright, param: 'level', action: 'set',
+    keyframes: [{ frame: 0, value: 0.2 }, { frame: 30, value: 0.8, interpolation: 'smooth' }],
+  }, (d) => (d.keyframes?.length === 2 ? null : JSON.stringify(d).slice(0, 300)));
+  void kfSet;
+  await expectOk('effect_keyframes (add で 1 点足す)', 'effect_keyframes', { clip_id: vClip.clip_id, index: idxBright, param: 'level', action: 'add', keyframes: [{ frame: 60, value: 0.5 }] }, (d) =>
+    d.keyframes?.length === 3 ? null : JSON.stringify(d).slice(0, 300));
+  await expectOk('effect_keyframes (move)', 'effect_keyframes', { clip_id: vClip.clip_id, index: idxBright, param: 'level', action: 'move', from_frame: 60, to_frame: 90 }, null);
+  await expectOk('effect_keyframes (remove)', 'effect_keyframes', { clip_id: vClip.clip_id, index: idxBright, param: 'level', action: 'remove', frames: [90] }, (d) =>
+    d.keyframes?.length === 2 ? null : JSON.stringify(d).slice(0, 300));
+  await expectOk('effect_keyframes (list)', 'effect_keyframes', { clip_id: vClip.clip_id, index: idxBright, param: 'level' }, (d) => (d.keyframes?.length === 2 ? null : JSON.stringify(d).slice(0, 300)));
+  await expectOk('effect_keyframes (clear)', 'effect_keyframes', { clip_id: vClip.clip_id, index: idxBright, param: 'level', action: 'clear' }, null);
+  await expectError('effect_keyframes (無いパラメーターは拒否)', 'effect_keyframes', { clip_id: vClip.clip_id, index: idxBright, param: 'nothing' });
+  await expectOk('effect_move (0 番を 1 番へ)', 'effect_move', { clip_id: vClip.clip_id, index: 0, to_index: 1 }, null);
+  await expectOk('effect_enable (0 番を無効に)', 'effect_enable', { clip_id: vClip.clip_id, index: 0, enabled: false }, null);
+  await expectOk('effect_enable (全部を有効に)', 'effect_enable', { clip_id: vClip.clip_id, enabled: true }, null);
+  await expectOk('effect_copy (クリップからクリップへ)', 'effect_copy', { from: { clip_id: vClip.clip_id }, to: { clip_id: rClip.clip_id } }, (d) => (d.copied >= 1 ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('effect_save_custom', 'effect_save_custom', { clip_id: vClip.clip_id, index: 0, name: 'smoke-b-custom', overwrite: true }, (d) =>
+    d.effect_id && d.path && existsSync(d.path) ? null : JSON.stringify(d).slice(0, 300));
+  await expectOk('audio_pan (音声のクリップを左へ)', 'audio_pan', { clip_id: aClip.clip_id, pan: -0.5 }, null);
+  await expectOk('audio_pan (値だけ変える)', 'audio_pan', { clip_id: aClip.clip_id, pan: 0.5 }, null);
+  await expectError('audio_pan (範囲外は拒否)', 'audio_pan', { clip_id: aClip.clip_id, pan: 2 }, 'BAD_ARGUMENT');
+  await expectError('effect_track_motion (無いクリップは NOT_FOUND)', 'effect_track_motion', { clip_id: 999999, rect: [10, 10, 50, 50] }, 'NOT_FOUND');
+  const fadeTarget = rClip.clip_id;
+  await expectOk('fade (頭を付ける)', 'fade', { clip_id: fadeTarget, side: 'in', duration: 0.4 }, null);
+  await expectOk('fade (remove で外す)', 'fade', { clip_id: fadeTarget, side: 'in', remove: true }, null);
+
+  // ---- マーカー ----
+  await expectOk('marker_add (ガイド・点)', 'marker_add', { position: 1, comment: '章1' }, null);
+  await expectOk('marker_add (ガイド・範囲)', 'marker_add', { position: 3, duration: 1, comment: '範囲' }, null);
+  await expectOk('marker_add (markers でまとめて)', 'marker_add', { markers: [{ position: 8, comment: 'まとめ1' }, { position: 9, comment: 'まとめ2', duration: 0.5 }] }, (d) =>
+    d.added === 2 ? null : JSON.stringify(d).slice(0, 200));
+  await expectError('marker_add (同じ位置は拒否)', 'marker_add', { position: 1, comment: 'x' }, 'BAD_ARGUMENT');
+  await expectOk('marker_list (ガイド)', 'marker_list', {}, (d) => (d.count >= 4 && d.categories ? null : JSON.stringify(d).slice(0, 300)));
+  await expectOk('marker_edit (コメントと長さ)', 'marker_edit', { position: 1, comment: '章1改', duration: 0.5 }, null);
+  const exp = await expectOk('marker_export (chapters)', 'marker_export', { format: 'chapters' }, (d) => (String(d.text ?? '').includes('章1改') ? null : JSON.stringify(d).slice(0, 300)));
+  void exp;
+  const mFile = out('markers.json');
+  await expectOk('marker_export (json をファイルへ)', 'marker_export', { format: 'json', file: mFile, overwrite: true }, (d) => (existsSync(mFile) ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('marker_remove (position)', 'marker_remove', { position: 8 }, null);
+  await expectOk('marker_import (章立ての文字列)', 'marker_import', { text: '0:20 インポート1\n0:25 インポート2' }, (d) => (d.added >= 2 ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('marker_add (素材のマーカー)', 'marker_add', { bin_id: av.bin_id, position: 2, comment: '素材の印' }, null);
+  await expectOk('marker_list (素材)', 'marker_list', { bin_id: av.bin_id }, (d) => (d.count === 1 ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('marker_remove (素材の全部)', 'marker_remove', { bin_id: av.bin_id, all: true }, null);
+  await expectOk('marker_add (at_gaps=true)', 'marker_add', { at_gaps: true }, null);
+  await expectOk('marker_remove (all=true でガイドを全部)', 'marker_remove', { all: true }, null);
+
+  // ---- 字幕 ----
+  const sub1 = await expectOk('subtitle_add (6b)', 'subtitle_add', { text: '字幕その一', start: 1, duration: 2 }, null);
+  const subId = sub1.data.subtitle?.subtitle_id ?? sub1.data.subtitle_id;
+  await expectOk('subtitle_layer (list)', 'subtitle_layer', {}, (d) => (d.layers ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('subtitle_layer (add)', 'subtitle_layer', { action: 'add' }, null);
+  await expectOk('subtitle_layer (active=0)', 'subtitle_layer', { action: 'active', layer: 0 }, null);
+  await expectOk('subtitle_split (2 秒で切る)', 'subtitle_split', { subtitle_id: subId, position: 2, left_text: '前半', right_text: '後半' }, (d) =>
+    d.left && d.right ? null : JSON.stringify(d).slice(0, 200));
+  await expectOk('subtitle_move (後半を 5 秒へ)', 'subtitle_move', { subtitle_id: subId, start: 5 }, null);
+  const srt = out('sub.srt');
+  await expectOk('subtitle_export (srt)', 'subtitle_export', { file: srt, overwrite: true }, (d) => (existsSync(srt) && readFileSync(srt, 'utf8').includes('前半') ? null : JSON.stringify(d).slice(0, 200)));
+  await expectError('subtitle_export (既にあるファイルは上書きしない)', 'subtitle_export', { file: srt });
+
+  // ---- タイトルの新機能 ----
+  const tAdd = await expectOk('title_add (items・gradient・回転・animation)', 'title_add', {
+    text: 'グラデーション', track_id: v2, position: 60, duration: 3, style: 'center_big',
+    gradient: { from: '#ffff00', to: '#ff0000', angle: 90 }, rotation: 5,
+    items: [{ type: 'rect', x: 100, y: 500, w: 400, h: 80, color: '#80000000', radius: 12 }, { type: 'ellipse', x: 1000, y: 100, w: 120, h: 120, color: '#ff3366' }],
+    animation: 'zoom_in',
+  }, (d) => (d.bin_id ? null : JSON.stringify(d).slice(0, 300)));
+  await expectOk('title_add (typewriter)', 'title_add', { text: 'タイプライター', track_id: v2, position: 64, duration: 3, typewriter: { step: 3, mode: 'char' } }, null);
+  await expectOk('title_edit (今の内容を返す)', 'title_edit', { bin_id: tAdd.data.bin_id }, (d) => (d.texts ? null : JSON.stringify(d).slice(0, 300)));
+  await expectOk('title_edit (texts で文字だけ置き換える)', 'title_edit', { bin_id: tAdd.data.bin_id, texts: ['置き換え後'] }, (d) =>
+    (d.texts ?? []).includes('置き換え後') ? null : JSON.stringify(d).slice(0, 300));
+  await expectOk('title_edit (色を変えて作り直す。文字は引き継ぐ)', 'title_edit', { bin_id: tAdd.data.bin_id, color: '#00ffcc', duration: 4 }, (d) =>
+    d.mode === 'rebuild' && (d.texts ?? []).includes('置き換え後') ? null : JSON.stringify(d).slice(0, 300));
+  await expectOk('title_edit (list_templates)', 'title_edit', { list_templates: true }, (d) => (d.templates !== undefined ? null : JSON.stringify(d).slice(0, 300)));
+  await expectError('title_edit (対象なしは拒否)', 'title_edit', { color: '#ffffff' }, 'BAD_ARGUMENT');
+  await expectError('title_add (text も template も無いは拒否)', 'title_add', { track_id: v2, position: 70 }, 'BAD_ARGUMENT');
+  await expectError('title_add (無い画像は拒否)', 'title_add', { text: 'x', track_id: v2, position: 70, items: [{ type: 'image', x: 0, y: 0, w: 10, h: 10, url: join(workDir, 'no.png') }] });
+
+  // ---- モニター・フレーム ----
+  await expectOk('monitor_zone (in/out)', 'monitor_zone', { in: 1, out: 3 }, (d) => (d.zone_in_frame === f(1) && d.zone_out_frame === f(3) ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('monitor_zone (読む)', 'monitor_zone', {}, (d) => (d.zone_in_frame === f(1) ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('monitor_zone (from=project)', 'monitor_zone', { from: 'project' }, null);
+  await expectOk('monitor_play (zone を 1 回)', 'monitor_play', { mode: 'zone' }, null);
+  await expectOk('monitor_play (停止)', 'monitor_play', { play: false }, null);
+  await expectOk('monitor_play (2 倍速)', 'monitor_play', { speed: 2, position: 0 }, null);
+  await expectOk('monitor_play (逆再生)', 'monitor_play', { speed: -1 }, null);
+  await expectOk('monitor_play (停止 2)', 'monitor_play', { play: false }, null);
+  await expectError('monitor_play (speed 範囲外は拒否)', 'monitor_play', { speed: 100 }, 'BAD_ARGUMENT');
+  const fe = out('frame.png');
+  await expectOk('frame_export (png)', 'frame_export', { output: fe, position: 61 }, (d) => (existsSync(fe) ? null : JSON.stringify(d).slice(0, 200)));
+  await expectError('frame_export (既にあるファイルは拒否)', 'frame_export', { output: fe, position: 61 });
+  await expectError('frame_export (拡張子が違うと拒否)', 'frame_export', { output: out('frame.bmp'), position: 1 }, 'BAD_ARGUMENT');
+
+  // ---- 書き出し ----
+  const presetName = 'smoke-b-preset';
+  await expectOk('render_preset_save (新規)', 'render_preset_save', { name: presetName, params: 'f=mp4 vcodec=libx264 acodec=aac crf=30', extension: 'mp4', overwrite: true }, (d) =>
+    d.name === presetName ? null : JSON.stringify(d).slice(0, 200));
+  await expectError('render_preset_save (同名は上書きなしなら拒否)', 'render_preset_save', { name: presetName, params: 'f=mp4 vcodec=libx264 acodec=aac crf=28', extension: 'mp4' });
+  await expectOk('render_preset_save (overwrite)', 'render_preset_save', { name: presetName, params: 'f=mp4 vcodec=libx264 acodec=aac crf=28', extension: 'mp4', overwrite: true }, (d) =>
+    d.overwritten === true ? null : JSON.stringify(d).slice(0, 200));
+  await expectOk('render_preset_save (base_preset から引き継ぐ)', 'render_preset_save', { name: 'smoke-b-preset-2pass', overwrite: true, base_preset: presetName, params: 'f=mp4 vcodec=libx264 vb=1500k acodec=aac ab=128k' }, null);
+  await expectError('render_preset_save (params も base_preset も無いは拒否)', 'render_preset_save', { name: 'smoke-b-x', extension: 'mp4' }, 'BAD_ARGUMENT');
+  await expectOk('render_presets に保存したプリセットが出る', 'render_presets', {}, (d) => (JSON.stringify(d).includes(presetName) ? null : '一覧に無い'));
+  const renderAndWait = async (label, args, check) => {
+    const r = await call('render', args);
+    if (r.isError) {
+      record(label, false, `render: ${r.text.slice(0, 300)}`);
+      return null;
+    }
+    let w = await call('render_wait', { job_id: r.data.job_id, timeout: 240 });
+    for (let i = 0; i < 4 && !w.isError && w.data.state === 'running'; i++) w = await call('render_wait', { job_id: r.data.job_id, timeout: 240 });
+    const problem = w.isError ? w.text.slice(0, 300) : w.data.state !== 'finished' ? `state=${w.data.state} ${w.data.error ?? ''}` : check ? check(w.data) : null;
+    record(label, !problem, problem ?? '');
+    return w.data;
+  };
+  const durOf = async (p) => (await call('media_probe', { path: p })).data.duration_seconds;
+  const rRange = out('range.mp4');
+  await renderAndWait('render (in=1・out=3 の範囲)', { output: rRange, preset: presetName, in: 1, out: 3, overwrite: true }, () => null);
+  record('render の範囲: 出力は約 2 秒', near(await durOf(rRange), 2, 0.3), `長さ=${await durOf(rRange)}`);
+  const rTwo = out('twopass.mp4');
+  await renderAndWait('render (two_pass)', { output: rTwo, preset: 'smoke-b-preset-2pass', in: 0, out: 2, two_pass: true, overwrite: true }, (d) =>
+    (d.steps ?? 1) >= 2 && existsSync(rTwo) ? null : `steps=${d.steps} exists=${existsSync(rTwo)}`);
+  const rOv = out('overlay.mp4');
+  await renderAndWait('render (overlay=timecode)', { output: rOv, preset: presetName, in: 0, out: 1, overlay: 'timecode', overwrite: true }, () => (existsSync(rOv) ? null : '出力が無い'));
+  const rStems = out('stems.mp4');
+  await renderAndWait('render (stems=true)', { output: rStems, preset: presetName, in: 0, out: 2, stems: true, overwrite: true }, (d) =>
+    (d.outputs?.length ?? 0) >= 2 ? null : `outputs=${JSON.stringify(d.outputs)}`);
+  await call('marker_add', { position: 0, comment: '区間A' });
+  await call('marker_add', { position: 1, comment: '区間B' });
+  const rGuide = out('guide.mp4');
+  await renderAndWait('render (per_guide=true)', { output: rGuide, preset: presetName, in: 0, out: 2, per_guide: true, overwrite: true }, (d) =>
+    (d.outputs?.length ?? 0) >= 2 ? null : `outputs=${JSON.stringify(d.outputs)}`);
+  const rSub = out('sub.mp4');
+  await renderAndWait('render (subtitles=true)', { output: rSub, preset: presetName, in: 0, out: 3, subtitles: true, overwrite: true }, () => (existsSync(rSub) ? null : '出力が無い'));
+  await expectError('render (two_pass と stems は併用できない)', 'render', { output: out('bad.mp4'), preset: presetName, two_pass: true, stems: true }, 'BAD_ARGUMENT');
+  await expectError('render (overlay 不正は拒否)', 'render', { output: out('bad2.mp4'), preset: presetName, overlay: 'zzz' }, 'BAD_ARGUMENT');
+  await call('marker_remove', { all: true });
+
+  // ---- 素材のジョブ: 切り出し・変換・プロキシ・手ぶれ補正 ----
+  const cutFile = out('cut.mp4');
+  await expectOk('media_cut_to_file (1〜2 秒を copy で)', 'media_cut_to_file', { bin_id: av.bin_id, in: 1, out: 2, path: cutFile, add_to_project: false }, null);
+  await expectOk('media_job_wait (切り出し)', 'media_job_wait', { timeout_seconds: 120 }, (d) => (existsSync(cutFile) ? null : `出力が無い ${JSON.stringify(d).slice(0, 200)}`));
+  await expectOk('media_transcode (profile 省略で一覧)', 'media_transcode', { bin_id: av.bin_id }, (d) => (d.profiles?.length > 0 ? null : JSON.stringify(d).slice(0, 200)));
+  await expectError('media_transcode (無い profile は拒否)', 'media_transcode', { bin_id: av.bin_id, profile: 'no-such-profile' });
+  await expectOk('media_proxy (作る)', 'media_proxy', { bin_id: av.bin_id }, (d) => ((d.started ?? []).length >= 1 || (d.skipped ?? []).length >= 1 ? null : JSON.stringify(d).slice(0, 300)));
+  await expectOk('media_job_wait (プロキシ)', 'media_job_wait', { timeout_seconds: 240 }, null);
+  await expectOk('media_proxy (外す)', 'media_proxy', { bin_id: av.bin_id, enable: false }, null);
+  await expectOk('media_job_wait (外した後)', 'media_job_wait', { timeout_seconds: 60 }, null);
+  const stab = await call('media_stabilize', { bin_id: av.bin_id });
+  record('media_stabilize (開始か、vidstab が無い環境の理由)', !stab.isError || /vidstab|stabilize|手ぶれ/.test(stab.text), stab.text.slice(0, 200));
+  if (!stab.isError) await call('media_job_wait', { timeout_seconds: 240 });
+
+  // ---- 音声合わせ ----
+  const alIns = await expectOk('timeline_insert (音声合わせ用に同じ素材の音声を a2 の 10 秒に)', 'timeline_insert', { bin_id: av.bin_id, track_id: a2, position: 10, mode: 'audio' }, null);
+  const alClip = alIns.data.clips?.[0];
+  // 基準は素材の頭（in=0）から置いた別トラックのクリップにする。基準の in が位置より大きいと合わせ先が 0 より前になり動かせない
+  const alRefIns = await expectOk('timeline_insert (音声合わせの基準を a1 の 100 秒に)', 'timeline_insert', { bin_id: av.bin_id, track_id: a1, position: 100, mode: 'audio' }, null);
+  const alRef = alRefIns.data.clips?.[0];
+  const align = await expectOk('audio_align (同じ素材: 素材の中の位置で合う)', 'audio_align', { reference_clip_id: alRef.clip_id, clip_ids: [alClip.clip_id] }, (d) =>
+    d.results?.length === 1 && d.results[0].moved === true && d.results[0].position_frame === f(100) ? null : JSON.stringify(d).slice(0, 300));
+  void align;
+  await expectError('audio_align (基準が無いクリップは NOT_FOUND)', 'audio_align', { reference_clip_id: 999999, clip_ids: [alClip.clip_id] }, 'NOT_FOUND');
+  await expectError('audio_align (clip_ids なしは拒否)', 'audio_align', { reference_clip_id: aClip.clip_id }, 'BAD_ARGUMENT');
+
+  // ---- 物体の切り抜き（SAM2。GPU 専用） ----
+  const mk = await call('mask_object', { bin_id: av.bin_id, in: 0, out: 1, points: [{ frame: 0, x: 640, y: 360 }], name: 'smoke-mask' });
+  if (mk.isError) {
+    const okReason = mk.data.code === 'NOT_READY';
+    record('mask_object (環境が無ければ NOT_READY で理由を返す)', okReason, `${mk.data.code}: ${mk.text.slice(0, 300)}`);
+  } else {
+    record('mask_object (GPU の cuda:0 でマスクを作る)', mk.data.device === 'cuda:0' && !!mk.data.mask_file && existsSync(mk.data.mask_file), JSON.stringify(mk.data).slice(0, 300));
+  }
+  await expectError('mask_object (無い素材は NOT_FOUND)', 'mask_object', { bin_id: '99999', points: [{ x: 1, y: 1 }] }, 'NOT_FOUND');
+  await expectError('mask_object (最初のフレームに指定が無いは拒否)', 'mask_object', { bin_id: av.bin_id, points: [{ frame: 5, x: 10, y: 10 }] }, 'BAD_ARGUMENT');
+
+  // ---- 素材の削除 ----
+  await expectError('media_delete (タイムラインで使っている素材は拒否)', 'media_delete', { bin_ids: [av.bin_id] });
+  await expectOk('media_delete (空のフォルダ)', 'media_delete', { bin_id: folder.data.bin_id }, (d) => (d.deleted?.length === 1 ? null : JSON.stringify(d).slice(0, 200)));
+
+  // ---- シーケンス・プロファイル（最後に行う。切り替わるため） ----
+  const seqBefore = await expectOk('sequence_list', 'sequence_list', {}, (d) => (d.sequences?.length >= 1 ? null : JSON.stringify(d).slice(0, 200)));
+  const firstSeq = seqBefore.data.sequences?.find((s) => s.uuid === seqBefore.data.active_uuid) ?? seqBefore.data.sequences?.[0];
+  // 選択からシーケンスを作る（clip_ids）。copy は元を残し、move は元をシーケンスへ移す
+  const seqCount1 = (await call('sequence_list', {})).data.sequences?.length ?? 0;
+  const seqIns = await expectOk('timeline_insert (シーケンス用のクリップを v1 の 300 秒に)', 'timeline_insert', { bin_id: av.bin_id, track_id: v1, position: 300, mode: 'video' }, null);
+  const seqSrc = seqIns.data.clips?.[0]?.clip_id;
+  const clipsBeforeSeq = (await allClips()).length;
+  const cpSeq = await expectOk('sequence_create clip_ids (copy)', 'sequence_create', { name: 'b-seq-copy', clip_ids: [seqSrc], mode: 'copy' }, (d) => (d.sequence ? null : JSON.stringify(d).slice(0, 300)));
+  record('sequence_create copy: シーケンスが 1 つ増える', ((await call('sequence_list', {})).data.sequences?.length ?? 0) === seqCount1 + 1, `前=${seqCount1}`);
+  await expectError('sequence_create clip_ids (無いクリップは NOT_FOUND)', 'sequence_create', { name: 'b-seq-x', clip_ids: [999999] }, 'NOT_FOUND');
+  void cpSeq;
+  await expectOk('sequence_open (copy の後に最初のシーケンスへ戻る)', 'sequence_open', { bin_id: firstSeq?.bin_id }, null);
+  record('sequence_create copy: 元のシーケンスに元のクリップが残る', (await allClips()).length === clipsBeforeSeq, `前=${clipsBeforeSeq} 後=${(await allClips()).length}`);
+  const created = await expectOk('sequence_create', 'sequence_create', { name: 'b-seq', video_tracks: 2, audio_tracks: 2 }, (d) => (d.sequence ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('sequence_list (増えている)', 'sequence_list', {}, (d) => (d.sequences?.length === (seqBefore.data.sequences?.length ?? 0) + 2 ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('sequence_open (最初のシーケンスへ戻る)', 'sequence_open', { bin_id: firstSeq?.bin_id }, null);
+  await expectOk('sequence_open (名前で)', 'sequence_open', { name: 'b-seq' }, null);
+  await expectOk('sequence_open (戻る)', 'sequence_open', { bin_id: firstSeq?.bin_id }, null);
+  await expectError('sequence_open (無い名前は NOT_FOUND)', 'sequence_open', { name: 'no-such-seq' }, 'NOT_FOUND');
+  void created;
+  await expectOk('project_set_profile (解像度だけ 1920x1080 へ。fps は同じ)', 'project_set_profile', { width: 1920, height: 1080, fps: 30 }, (d) =>
+    d.profile?.width === 1920 && d.profile?.height === 1080 && d.reloaded === false ? null : JSON.stringify(d).slice(0, 300));
+  await expectOk('project_set_profile (元の 1280x720 へ)', 'project_set_profile', { width: 1280, height: 720, fps: 30 }, null);
+  await expectError('project_set_profile (存在しない組み合わせ)', 'project_set_profile', { width: 7, height: 7, fps: 7 });
+}

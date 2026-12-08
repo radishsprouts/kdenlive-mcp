@@ -11,6 +11,7 @@
 
 #include "toolcore.h"
 
+#include "bin/model/markerlistmodel.hpp"
 #include "core.h"
 #include "doc/kdenlivedoc.h"
 #include "kdenlivesettings.h"
@@ -20,6 +21,7 @@
 #include "render/renderserver.h"
 #include "renderpresets/renderpresetmodel.hpp"
 #include "renderpresets/renderpresetrepository.hpp"
+#include "timeline2/model/timelineitemmodel.hpp"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -66,6 +68,9 @@ struct RenderJobState
     qint64 elapsedMs{0};
     QPointer<QProcess> process;
     QList<Waiter> waiters;
+    std::vector<RenderRequest::RenderJob> queue; // 順に動かす書き出し（2 パス・音声トラックごと・ガイドごとで複数になる）
+    int index{0};
+    QString currentUrl; // kdenlive_render が進み具合・終了の通知に使う URL（今の書き出しの出力先）
     bool running() const { return state == QLatin1String("running"); }
 };
 
@@ -90,7 +95,7 @@ std::shared_ptr<RenderJobState> findByOutput(const QString &url)
 {
     const QString key = normalizePath(url);
     for (const auto &job : jobs()) {
-        if (job->running() && normalizePath(job->output) == key) {
+        if (job->running() && (normalizePath(job->currentUrl) == key || normalizePath(job->output) == key)) {
             return job;
         }
     }
@@ -109,6 +114,17 @@ QJsonObject jobJson(const RenderJobState &job)
     o.insert(QStringLiteral("progress"), job.progress);
     o.insert(QStringLiteral("frame"), job.frame);
     o.insert(QStringLiteral("total_frames"), job.totalFrames);
+    if (job.queue.size() > 1) {
+        o.insert(QStringLiteral("step"), job.index + 1);
+        o.insert(QStringLiteral("steps"), int(job.queue.size()));
+        QJsonArray outputs;
+        for (const auto &rj : job.queue) {
+            if (!outputs.contains(rj.outputFile)) {
+                outputs.append(rj.outputFile);
+            }
+        }
+        o.insert(QStringLiteral("outputs"), outputs);
+    }
     const qint64 elapsed = job.running() ? job.timer.elapsed() : job.elapsedMs;
     o.insert(QStringLiteral("elapsed_seconds"), std::round(double(elapsed) / 100.0) / 10.0);
     const QFileInfo info(job.output);
@@ -159,6 +175,22 @@ void finishJob(const std::shared_ptr<RenderJobState> &job, const QString &state,
     }
 }
 
+void startSubJob(const std::shared_ptr<RenderJobState> &job);
+
+/** キューの idx 番の書き出しが終わった。次があれば続けて始め、無ければ全体を終える */
+void subJobFinished(const std::shared_ptr<RenderJobState> &job, int idx, const QString &state, const QString &error)
+{
+    if (!job->running() || job->index != idx) {
+        return;
+    }
+    if (state == QLatin1String("finished") && idx + 1 < int(job->queue.size())) {
+        job->index = idx + 1;
+        startSubJob(job);
+        return;
+    }
+    finishJob(job, state, error);
+}
+
 /** 本体の RenderServer のシグナルを、1回だけ受け取る */
 bool connectRenderServer()
 {
@@ -185,7 +217,7 @@ bool connectRenderServer()
             return;
         }
         if (status == -1) {
-            finishJob(job, QStringLiteral("finished"), QString());
+            subJobFinished(job, job->index, QStringLiteral("finished"), QString());
         } else if (status == -3) {
             finishJob(job, QStringLiteral("aborted"), QString());
         } else {
@@ -245,6 +277,67 @@ bool buildParams(const QString &presetName, const QString &encoder, const QStrin
         vcodec = amf;
     }
     return true;
+}
+
+// ---- 書き出しのプロセス ----
+
+/** job のキューの今の番（job->index）を kdenlive_render で始める */
+void startSubJob(const std::shared_ptr<RenderJobState> &job)
+{
+    const RenderRequest::RenderJob renderJob = job->queue.at(job->index);
+    const int idx = job->index;
+    job->currentUrl = renderJob.outputFile;
+    job->progress = 0;
+    job->frame = 0;
+
+    QString rendererPath = KdenliveSettings::kdenliverendererpath();
+    if (rendererPath.isEmpty() || !QFileInfo::exists(rendererPath)) {
+        rendererPath = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(QStringLiteral("kdenlive_render"));
+#ifdef Q_OS_WIN
+        rendererPath += QStringLiteral(".exe");
+#endif
+    }
+    QStringList rendererArgs = RenderRequest::argsByJob(renderJob);
+    if (KdenliveSettings::keepRenderLogFiles()) {
+        rendererArgs << QStringLiteral("--debug");
+    }
+    auto *proc = new QProcess(qApp);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    if (!KdenliveSettings::hwDecoding().isEmpty()) {
+        env.insert(QLatin1String("MLT_AVFORMAT_HWACCEL"), KdenliveSettings::hwDecoding());
+    }
+    proc->setProcessEnvironment(env);
+    proc->setProgram(rendererPath);
+    proc->setArguments(rendererArgs);
+    proc->setStandardOutputFile(QProcess::nullDevice());
+    proc->setStandardErrorFile(QProcess::nullDevice());
+    job->process = proc;
+
+    // 2 パスの 1 パス目は NUL へ書くので、ファイルの有無では成否を見ない
+    const bool writesFile = renderJob.outputPath == renderJob.outputFile;
+    const QString checkPath = renderJob.outputPath;
+
+    // kdenlive_render が結果を送らずに終わった時（起動失敗・異常終了）の保険
+    QObject::connect(proc, &QProcess::errorOccurred, qApp, [job, proc, rendererPath, idx](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart) {
+            subJobFinished(job, idx, QStringLiteral("failed"), QStringLiteral("kdenlive_render を起動できませんでした: %1").arg(rendererPath));
+            proc->deleteLater();
+        }
+    });
+    QObject::connect(proc, &QProcess::finished, qApp, [job, proc, idx, writesFile, checkPath](int exitCode, QProcess::ExitStatus exitStatus) {
+        // 本体への最後の通知（ソケット）が先に届くのを少し待つ
+        QTimer::singleShot(1500, qApp, [job, idx, writesFile, checkPath, exitCode, exitStatus]() {
+            if (job->running() && job->index == idx) {
+                const bool ok = exitStatus == QProcess::NormalExit && exitCode == 0 && (!writesFile || QFileInfo::exists(checkPath));
+                subJobFinished(
+                    job, idx, ok ? QStringLiteral("finished") : QStringLiteral("failed"),
+                    ok ? QString()
+                       : QStringLiteral("kdenlive_render が結果を返さずに終了しました（終了コード %1）。ログ: %2.log").arg(exitCode).arg(job->output));
+            }
+        });
+        proc->deleteLater();
+    });
+    proc->start();
 }
 
 // ---- render_presets ----
@@ -393,75 +486,66 @@ ToolResult toolRender(const QJsonObject &args)
                                     .arg(duration));
     }
 
+    // 追加の指定
+    const bool twoPass = argBool(args, QStringLiteral("two_pass"), false);
+    const bool useProxy = argBool(args, QStringLiteral("use_proxy"), false);
+    const bool stems = argBool(args, QStringLiteral("stems"), false);
+    const bool perGuide = argBool(args, QStringLiteral("per_guide"), false);
+    const bool subtitles = argBool(args, QStringLiteral("subtitles"), false);
+    QString overlayData;
+    const QString overlay = argString(args, QStringLiteral("overlay"));
+    if (!overlay.isEmpty() && overlay != QLatin1String("none")) {
+        if (overlay == QLatin1String("timecode")) {
+            overlayData = QStringLiteral("#timecode#");
+        } else if (overlay == QLatin1String("timecode_ndf")) {
+            overlayData = QStringLiteral("#smtpe_ndf#");
+        } else if (overlay == QLatin1String("frame")) {
+            overlayData = QStringLiteral("#frame#");
+        } else {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("overlay は none・timecode・timecode_ndf・frame のどれかにしてください"));
+        }
+    }
+    if (twoPass && stems) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("two_pass と stems（音声をトラックごとに別ファイル）は同時に使えません"));
+    }
+    if (twoPass && perGuide) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("two_pass と per_guide（ガイドごとに別ファイル）は同時に使えません"));
+    }
+
     RenderRequest request;
     request.setBounds(first, endExclusive - 1);
     request.setOutputFile(output);
     request.setPresetParams(params);
     request.setDelayedRendering(false);
-    request.setProxyRendering(false);
-    request.setEmbedSubtitles(false);
-    request.setTwoPass(false);
-    request.setAudioFilePerTrack(false);
-    request.setOverlayData(QString());
+    request.setProxyRendering(useProxy);
+    request.setEmbedSubtitles(subtitles);
+    request.setTwoPass(twoPass);
+    request.setAudioFilePerTrack(stems);
+    request.setOverlayData(overlayData);
+    if (perGuide) {
+        auto tl = pCore->projectManager()->getTimeline();
+        std::shared_ptr<MarkerListModel> guides = tl ? tl->getGuideModel() : nullptr;
+        if (!guides || guides->getAllMarkers().isEmpty()) {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("per_guide にはガイドが要ります。marker_add（bin_id を省略）でガイドを置いてください"));
+        }
+        request.setGuideParams(guides, true, hasKey(args, QStringLiteral("guide_category")) ? argInt(args, QStringLiteral("guide_category"), -1) : -1);
+    }
     const std::vector<RenderRequest::RenderJob> renderJobs = request.process();
     if (!request.errorMessages().isEmpty() || renderJobs.empty()) {
         return ToolResult::fail(Code::Failed, QStringLiteral("書き出しの準備で失敗しました: %1").arg(request.errorMessages().join(QStringLiteral(" / "))));
     }
-    const RenderRequest::RenderJob &renderJob = renderJobs.front();
 
     auto job = std::make_shared<RenderJobState>();
     job->id = QStringLiteral("render-%1").arg(++jobCounter());
-    job->output = renderJob.outputPath;
+    job->output = renderJobs.front().outputFile;
     job->preset = presetName;
     job->encoder = encoder;
     job->vcodec = vcodec;
     job->totalFrames = endExclusive - first;
+    job->queue = renderJobs;
     job->timer.start();
-
-    QString rendererPath = KdenliveSettings::kdenliverendererpath();
-    if (rendererPath.isEmpty() || !QFileInfo::exists(rendererPath)) {
-        rendererPath = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(QStringLiteral("kdenlive_render"));
-#ifdef Q_OS_WIN
-        rendererPath += QStringLiteral(".exe");
-#endif
-    }
-    QStringList rendererArgs = RenderRequest::argsByJob(renderJob);
-    if (KdenliveSettings::keepRenderLogFiles()) {
-        rendererArgs << QStringLiteral("--debug");
-    }
-    auto *proc = new QProcess(qApp);
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    if (!KdenliveSettings::hwDecoding().isEmpty()) {
-        env.insert(QLatin1String("MLT_AVFORMAT_HWACCEL"), KdenliveSettings::hwDecoding());
-    }
-    proc->setProcessEnvironment(env);
-    proc->setProgram(rendererPath);
-    proc->setArguments(rendererArgs);
-    proc->setStandardOutputFile(QProcess::nullDevice());
-    proc->setStandardErrorFile(QProcess::nullDevice());
-    job->process = proc;
     jobs().insert(job->id, job);
-
-    // kdenlive_render が結果を送らずに終わった時（起動失敗・異常終了）の保険
-    QObject::connect(proc, &QProcess::errorOccurred, qApp, [job, proc, rendererPath](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart) {
-            finishJob(job, QStringLiteral("failed"), QStringLiteral("kdenlive_render を起動できませんでした: %1").arg(rendererPath));
-            proc->deleteLater();
-        }
-    });
-    QObject::connect(proc, &QProcess::finished, qApp, [job, proc](int exitCode, QProcess::ExitStatus exitStatus) {
-        // 本体への最後の通知（ソケット）が先に届くのを少し待つ
-        QTimer::singleShot(1500, qApp, [job, exitCode, exitStatus]() {
-            if (job->running()) {
-                const bool ok = exitStatus == QProcess::NormalExit && exitCode == 0 && QFileInfo::exists(job->output);
-                finishJob(job, ok ? QStringLiteral("finished") : QStringLiteral("failed"),
-                          ok ? QString()
-                             : QStringLiteral("kdenlive_render が結果を返さずに終了しました（終了コード %1）。ログ: %2.log").arg(exitCode).arg(job->output));
-            }
-        });
-        proc->deleteLater();
-    });
-    proc->start();
+    startSubJob(job);
 
     QJsonObject data = jobJson(*job);
     data.insert(QStringLiteral("in_frame"), first);
@@ -511,7 +595,7 @@ ToolResult toolRenderAbort(const QJsonObject &args)
         return ToolResult::ok(jobJson(*job), QStringLiteral("この書き出しは既に終わっています（%1）").arg(job->state));
     }
     // 本体の「中止」と同じ経路（RenderServer が kdenlive_render へ abort を送る）
-    Q_EMIT pCore->window()->abortRenderJob(job->output);
+    Q_EMIT pCore->window()->abortRenderJob(job->currentUrl.isEmpty() ? job->output : job->currentUrl);
     // 中止の通知が来ない時のために、少し待ってからプロセスを止める
     QTimer::singleShot(5000, qApp, [job]() {
         if (job->running()) {
@@ -564,17 +648,28 @@ void registerRenderTools(ToolRegistry &registry)
         d.description =
             QStringLiteral("プロジェクトを動画ファイルへ書き出す（別のプロセスで動く。すぐ job_id を返し、GUI も止まらない）。終わりは render_wait で待つ。"
                            "encoder で cpu（x264/x265。既定）か gpu（AMD の AMF。h264_amf / hevc_amf）を選べる。gpu は H.264 / H.265 のプリセットだけ使える。"
-                           "書き出し先が既にある時は overwrite: true が無ければ失敗する（既存のファイルを上書きしない）。同時に動かせるのは 1 本だけ");
-        d.inputSchema =
-            object({{QStringLiteral("output"), str(QStringLiteral("書き出し先のファイルのフルパス。拡張子は省略可（プリセットの形式を付ける）"))},
-                    {QStringLiteral("preset"), str(QStringLiteral("プリセット名（render_presets で調べる）。省略は MP4-H264/AAC"))},
-                    {QStringLiteral("encoder"),
-                     enumStr({QStringLiteral("cpu"), QStringLiteral("gpu")}, QStringLiteral("cpu は x264/x265、gpu は AMD の AMF。省略は cpu"))},
-                    {QStringLiteral("quality"), integer(QStringLiteral("画質 0〜63（小さいほど高画質）。省略はプリセットの既定"))},
-                    {QStringLiteral("in"), num(QStringLiteral("書き出す範囲の始まり（秒）。in_frame も可。省略は 0"))},
-                    {QStringLiteral("out"), num(QStringLiteral("書き出す範囲の終わり（秒。含まない）。out_frame も可。省略はプロジェクトの終わり"))},
-                    {QStringLiteral("overwrite"), boolean(QStringLiteral("書き出し先が既にあっても上書きする。省略は false"))}},
-                   {QStringLiteral("output")});
+                           "書き出し先が既にある時は overwrite: true が無ければ失敗する（既存のファイルを上書きしない）。同時に動かせるのは 1 本だけ。"
+                           "2 パス・音声のトラックごと・ガイドごとの書き出しは複数のファイルを順に作る（結果の step / steps / outputs で分かる）");
+        d.inputSchema = object(
+            {{QStringLiteral("output"), str(QStringLiteral("書き出し先のファイルのフルパス。拡張子は省略可（プリセットの形式を付ける）"))},
+             {QStringLiteral("preset"), str(QStringLiteral("プリセット名（render_presets で調べる）。省略は MP4-H264/AAC"))},
+             {QStringLiteral("encoder"),
+              enumStr({QStringLiteral("cpu"), QStringLiteral("gpu")}, QStringLiteral("cpu は x264/x265、gpu は AMD の AMF。省略は cpu"))},
+             {QStringLiteral("quality"), integer(QStringLiteral("画質 0〜63（小さいほど高画質）。省略はプリセットの既定"))},
+             {QStringLiteral("in"), num(QStringLiteral("書き出す範囲の始まり（秒）。in_frame も可。省略は 0"))},
+             {QStringLiteral("out"), num(QStringLiteral("書き出す範囲の終わり（秒。含まない）。out_frame も可。省略はプロジェクトの終わり"))},
+             {QStringLiteral("overwrite"), boolean(QStringLiteral("書き出し先が既にあっても上書きする。省略は false"))},
+             {QStringLiteral("two_pass"),
+              boolean(QStringLiteral("2 パスで書き出す（ビットレート指定のプリセットで使う。stems・per_guide とは併用できない）。省略は false"))},
+             {QStringLiteral("use_proxy"), boolean(QStringLiteral("プロキシ素材のまま書き出す（速いが画質は下がる）。省略は false（元の素材で書き出す）"))},
+             {QStringLiteral("stems"), boolean(QStringLiteral("映像とは別に、音声をトラックごとのファイルにも書き出す。省略は false"))},
+             {QStringLiteral("per_guide"), boolean(QStringLiteral("ガイド（marker_add）の区間ごとに別のファイルへ書き出す。省略は false"))},
+             {QStringLiteral("guide_category"), integer(QStringLiteral("per_guide で、区切りに使うガイドの種類（marker_list の categories）。省略は全部"))},
+             {QStringLiteral("overlay"), enumStr({QStringLiteral("none"), QStringLiteral("timecode"), QStringLiteral("timecode_ndf"), QStringLiteral("frame")},
+                                                 QStringLiteral("映像へタイムコード・フレーム番号を焼き込む。省略は none"))},
+             {QStringLiteral("subtitles"),
+              boolean(QStringLiteral("字幕を映像へ焼き込まず、動画ファイルの字幕トラックとして埋め込む（字幕があるプロジェクトだけ）。省略は false"))}},
+            {QStringLiteral("output")});
         d.sync = toolRender;
         registry.add(std::move(d));
     }

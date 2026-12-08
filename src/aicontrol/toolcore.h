@@ -96,6 +96,15 @@ void registerFrameTools(ToolRegistry &registry);
 void registerRenderTools(ToolRegistry &registry);
 void registerQcTools(ToolRegistry &registry);
 void registerAnalysisTools(ToolRegistry &registry);
+void registerExtraTimelineTools(ToolRegistry &registry);
+void registerExtraProjectTools(ToolRegistry &registry);
+void registerExtraBinTools(ToolRegistry &registry);
+void registerExtraTransitionTools(ToolRegistry &registry);
+void registerExtraEffectTools(ToolRegistry &registry);
+void registerExtraMarkerTools(ToolRegistry &registry);
+void registerExtraSubtitleTools(ToolRegistry &registry);
+void registerExtraMediaTools(ToolRegistry &registry);
+void registerExtraMiscTools(ToolRegistry &registry);
 
 /** ffmpeg / ffprobe の実行ファイル。設定のパス → Kdenlive の隣 → PATH の順に探す。見つからなければ空 */
 QString findMediaTool(const QString &configured, const QString &name);

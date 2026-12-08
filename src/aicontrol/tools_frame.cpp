@@ -17,6 +17,7 @@
 #include "monitor/monitor.h"
 #include "monitor/monitormanager.h"
 #include "project/projectmanager.h"
+#include "timeline2/model/timelineitemmodel.hpp"
 
 #include <mlt++/Mlt.h>
 
@@ -24,6 +25,7 @@
 #include <QBuffer>
 #include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
 #include <QImage>
 #include <QPainter>
 #include <QPixmap>
@@ -33,6 +35,7 @@
 #include <cmath>
 #include <functional>
 #include <memory>
+#include <unordered_set>
 
 namespace AiControl {
 
@@ -470,6 +473,20 @@ ToolResult toolMonitorPlay(const QJsonObject &args)
     if (!position.valid()) {
         return ToolResult::fail(Code::BadArgument, position.error);
     }
+    QString mode = argString(args, QStringLiteral("mode"));
+    if (mode.isEmpty()) {
+        mode = QStringLiteral("normal");
+    }
+    if (mode != QLatin1String("normal") && mode != QLatin1String("zone") && mode != QLatin1String("zone_from_cursor") && mode != QLatin1String("loop_zone")) {
+        return ToolResult::fail(
+            Code::BadArgument, QStringLiteral("mode は normal・zone（ゾーンの始めから 1 "
+                                              "回）・zone_from_cursor（今の位置からゾーンの終わりまで）・loop_zone（ゾーンを繰り返す）のどれかにしてください"));
+    }
+    const bool hasSpeed = hasKey(args, QStringLiteral("speed"));
+    const double speed = hasSpeed ? args.value(QStringLiteral("speed")).toDouble() : 1.0;
+    if (hasSpeed && (!args.value(QStringLiteral("speed")).isDouble() || std::abs(speed) < 0.01 || std::abs(speed) > 32)) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("speed は 0.01〜32 の倍率にしてください（負の値で逆再生。1 が等倍）"));
+    }
     if (position.present) {
         ToolResult fail;
         if (!checkFrameRange(position.frames, fail)) {
@@ -479,13 +496,168 @@ ToolResult toolMonitorPlay(const QJsonObject &args)
         requested = position.frames;
     }
     const bool play = argBool(args, QStringLiteral("play"), true);
-    if (play && !monitor->isPlaying()) {
+    if (play) {
         pCore->monitorManager()->activateMonitor(Kdenlive::ProjectMonitor, false);
-        monitor->slotPlay();
-    } else if (!play && monitor->isPlaying()) {
+        if (monitor->isPlaying()) {
+            monitor->pause();
+        }
+        if (mode == QLatin1String("zone")) {
+            monitor->slotPlayZone(true);
+        } else if (mode == QLatin1String("zone_from_cursor")) {
+            monitor->slotPlayZone(false);
+        } else if (mode == QLatin1String("loop_zone")) {
+            monitor->slotLoopZone();
+        } else if (hasSpeed && std::abs(speed - 1.0) > 0.001) {
+            if (speed > 0) {
+                monitor->slotForward(speed);
+            } else {
+                monitor->slotRewind(speed);
+            }
+        } else {
+            monitor->slotPlay();
+        }
+    } else if (monitor->isPlaying()) {
         monitor->pause();
     }
     return monitorState(requested);
+}
+
+// ---- monitor_zone ----
+
+ToolResult zoneState()
+{
+    Monitor *monitor = pCore->monitorManager() ? pCore->monitorManager()->projectMonitor() : nullptr;
+    if (!monitor) {
+        return ToolResult::fail(Code::Failed, QStringLiteral("プロジェクトモニターがありません"));
+    }
+    const QPoint zone = monitor->getZoneInfo();
+    QJsonObject data;
+    putTime(data, QStringLiteral("zone_in"), zone.x());
+    putTime(data, QStringLiteral("zone_out"), zone.y());
+    putTime(data, QStringLiteral("zone_duration"), zone.y() - zone.x());
+    return ToolResult::ok(data);
+}
+
+ToolResult toolMonitorZone(const QJsonObject &args)
+{
+    Monitor *monitor = pCore->monitorManager() ? pCore->monitorManager()->projectMonitor() : nullptr;
+    if (!monitor) {
+        return ToolResult::fail(Code::Failed, QStringLiteral("プロジェクトモニターがありません"));
+    }
+    const TimeArg in = readTime(args, QStringLiteral("in"));
+    const TimeArg out = readTime(args, QStringLiteral("out"));
+    if (!in.valid() || !out.valid()) {
+        return ToolResult::fail(Code::BadArgument, in.valid() ? out.error : in.error);
+    }
+    const QString from = argString(args, QStringLiteral("from"));
+    if (!in.present && !out.present && from.isEmpty()) {
+        return zoneState();
+    }
+    const QPoint current = monitor->getZoneInfo();
+    int newIn = current.x();
+    int newOut = current.y();
+    const int duration = pCore->projectDuration();
+    if (!from.isEmpty()) {
+        if (from != QLatin1String("selection") && from != QLatin1String("project") && from != QLatin1String("cursor_to_end")) {
+            return ToolResult::fail(
+                Code::BadArgument,
+                QStringLiteral("from は selection（選択中のクリップの範囲）・project（全体）・cursor_to_end（今の位置から終わりまで）のどれかにしてください"));
+        }
+        if (from == QLatin1String("project")) {
+            newIn = 0;
+            newOut = duration;
+        } else if (from == QLatin1String("cursor_to_end")) {
+            newIn = pCore->getMonitorPosition(Kdenlive::ProjectMonitor);
+            newOut = duration;
+        } else {
+            auto tl = pCore->projectManager()->getTimeline();
+            const std::unordered_set<int> items = tl ? tl->getCurrentSelection() : std::unordered_set<int>();
+            int first = INT_MAX;
+            int last = -1;
+            for (int id : items) {
+                if (!tl->isClip(id) && !tl->isComposition(id)) {
+                    continue;
+                }
+                const int p = tl->getItemPosition(id);
+                first = std::min(first, p);
+                last = std::max(last, p + tl->getItemPlaytime(id));
+            }
+            if (last < 0) {
+                return ToolResult::fail(Code::NotFound, QStringLiteral("選択中のクリップがありません。timeline_select で選んでください"));
+            }
+            newIn = first;
+            newOut = last;
+        }
+    }
+    if (in.present) {
+        newIn = in.frames;
+    }
+    if (out.present) {
+        newOut = out.frames;
+    }
+    if (newIn < 0 || newOut <= newIn || newOut > duration) {
+        return ToolResult::fail(Code::BadArgument,
+                                QStringLiteral("ゾーンが不正です（in=%1, out=%2, プロジェクトの長さ %3 フレーム）。in < out で、長さの内側にしてください")
+                                    .arg(newIn)
+                                    .arg(newOut)
+                                    .arg(duration));
+    }
+    monitor->slotSetZone(QPoint(newIn, newOut));
+    return zoneState();
+}
+
+// ---- frame_export ----
+
+ToolResult toolFrameExport(const QJsonObject &args)
+{
+    const QString output = argString(args, QStringLiteral("output"));
+    if (output.trimmed().isEmpty()) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("output（書き出す画像のフルパス。拡張子は png か jpg）を指定してください"));
+    }
+    if (QFileInfo(output).isRelative()) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("output は絶対パスで指定してください"));
+    }
+    const QString suffix = QFileInfo(output).suffix().toLower();
+    if (suffix != QLatin1String("png") && suffix != QLatin1String("jpg") && suffix != QLatin1String("jpeg")) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("output の拡張子は .png か .jpg にしてください"));
+    }
+    if (QFileInfo::exists(output) && !argBool(args, QStringLiteral("overwrite"), false)) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("書き出し先が既にあります: %1。上書きするなら overwrite: true にしてください").arg(output));
+    }
+    TimeArg position = readTime(args, QStringLiteral("position"));
+    if (!position.valid()) {
+        return ToolResult::fail(Code::BadArgument, position.error);
+    }
+    const int frame = position.present ? position.frames : pCore->getMonitorPosition(Kdenlive::ProjectMonitor);
+    ToolResult fail;
+    if (!checkFrameRange(frame, fail)) {
+        return fail;
+    }
+    std::unique_ptr<Mlt::Producer> producer = pCore->getMasterProducerInstance();
+    if (!producer || !producer->is_valid()) {
+        return ToolResult::fail(Code::Failed, QStringLiteral("フレームを描くための producer を作れませんでした"));
+    }
+    const QSize size = pCore->getCurrentFrameSize();
+    QImage image = KThumb::getFrame(*producer, frame, size.width(), size.height(), 0);
+    if (image.isNull()) {
+        return ToolResult::fail(Code::Failed, QStringLiteral("フレーム %1 を描けませんでした").arg(frame));
+    }
+    const double sar = pCore->getCurrentSar();
+    if (sar > 0 && std::abs(sar - 1.0) > 0.01) {
+        image = image.scaled(int(std::lround(image.width() * sar)), image.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    }
+    QDir().mkpath(QFileInfo(output).absolutePath());
+    const bool jpeg = suffix != QLatin1String("png");
+    if (!image.save(output, jpeg ? "JPEG" : "PNG", jpeg ? std::clamp(argInt(args, QStringLiteral("quality"), 95), 10, 100) : -1)) {
+        return ToolResult::fail(Code::Failed, QStringLiteral("画像を書けませんでした: %1").arg(output));
+    }
+    QJsonObject data;
+    data.insert(QStringLiteral("file"), output);
+    putTime(data, QStringLiteral("position"), frame);
+    data.insert(QStringLiteral("width"), image.width());
+    data.insert(QStringLiteral("height"), image.height());
+    data.insert(QStringLiteral("size_bytes"), double(QFileInfo(output).size()));
+    return ToolResult::ok(data, QStringLiteral("プロジェクトの完成した映像の 1 コマを、プロジェクトの解像度のまま書き出しました"));
 }
 
 } // namespace
@@ -562,11 +734,47 @@ void registerFrameTools(ToolRegistry &registry)
     {
         ToolDef d;
         d.name = QStringLiteral("monitor_play");
-        d.description =
-            QStringLiteral("プロジェクトモニターの再生を始める・止める。position を付けると、その位置へ合わせてから切り替える。結果に今の位置と再生中かを返す");
+        d.description = QStringLiteral(
+            "プロジェクトモニターの再生を始める・止める。position を付けると、その位置へ合わせてから切り替える。"
+            "mode でゾーン（monitor_zone）の再生（zone・zone_from_cursor・loop_zone）、speed で倍速・逆再生もできる。結果に今の位置と再生中かを返す");
         d.inputSchema = object({{QStringLiteral("play"), boolean(QStringLiteral("true で再生、false で停止。省略は true"))},
-                                {QStringLiteral("position"), num(QStringLiteral("先に合わせる位置（秒）。position_frame も可"))}});
+                                {QStringLiteral("position"), num(QStringLiteral("先に合わせる位置（秒）。position_frame も可"))},
+                                {QStringLiteral("mode"),
+                                 enumStr({QStringLiteral("normal"), QStringLiteral("zone"), QStringLiteral("zone_from_cursor"), QStringLiteral("loop_zone")},
+                                         QStringLiteral("normal は今の位置から。zone はゾーンの始めから 1 回、zone_from_cursor "
+                                                        "は今の位置からゾーンの終わりまで、loop_zone はゾーンを繰り返す。省略は normal"))},
+                                {QStringLiteral("speed"), num(QStringLiteral("再生の倍率 0.01〜32。負の値で逆再生。省略は等倍（mode が normal の時だけ）"))}});
         d.sync = toolMonitorPlay;
+        registry.add(std::move(d));
+    }
+    {
+        ToolDef d;
+        d.name = QStringLiteral("monitor_zone");
+        d.description = QStringLiteral("プロジェクトモニターのゾーン（再生・書き出し・挿入などの対象にする範囲）を読む・決める。引数なしで今のゾーンを返す。"
+                                       "in / out（out は含まない）で直接決めるか、from で選択中のクリップ・全体・今の位置から終わりまでに合わせる");
+        d.inputSchema = object(
+            {{QStringLiteral("in"), num(QStringLiteral("ゾーンの始まり（秒）。in_frame も可"))},
+             {QStringLiteral("out"), num(QStringLiteral("ゾーンの終わり（秒。含まない）。out_frame も可"))},
+             {QStringLiteral("from"),
+              enumStr({QStringLiteral("selection"), QStringLiteral("project"), QStringLiteral("cursor_to_end")},
+                      QStringLiteral(
+                          "selection は選択中のクリップの範囲、project は全体、cursor_to_end は今の位置から終わりまで。in / out があればそちらが優先"))}});
+        d.sync = toolMonitorZone;
+        registry.add(std::move(d));
+    }
+    {
+        ToolDef d;
+        d.name = QStringLiteral("frame_export");
+        d.description = QStringLiteral(
+            "プロジェクトの完成した映像（全トラックの合成・タイトル・字幕・エフェクト込み）の 1 コマを、プロジェクトの解像度のまま画像ファイル（png / "
+            "jpg）へ書き出す。"
+            "position を省略するとモニターの今の位置。確認用に見るだけなら frame_preview を使う。既にあるファイルは overwrite: true が無ければ上書きしない");
+        d.inputSchema = object({{QStringLiteral("output"), str(QStringLiteral("書き出し先のフルパス（.png か .jpg）"))},
+                                {QStringLiteral("position"), num(QStringLiteral("位置（秒）。position_frame も可。省略はモニターの今の位置"))},
+                                {QStringLiteral("quality"), integer(QStringLiteral("jpg の品質 10〜100。省略は 95"))},
+                                {QStringLiteral("overwrite"), boolean(QStringLiteral("既にあるファイルを上書きする。省略は false"))}},
+                               {QStringLiteral("output")});
+        d.sync = toolFrameExport;
         registry.add(std::move(d));
     }
 }

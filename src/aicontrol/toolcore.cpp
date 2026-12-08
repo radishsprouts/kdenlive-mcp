@@ -127,6 +127,15 @@ void registerAllTools(ToolRegistry &registry)
     registerRenderTools(registry);
     registerQcTools(registry);
     registerAnalysisTools(registry);
+    registerExtraTimelineTools(registry);
+    registerExtraProjectTools(registry);
+    registerExtraBinTools(registry);
+    registerExtraTransitionTools(registry);
+    registerExtraEffectTools(registry);
+    registerExtraMarkerTools(registry);
+    registerExtraSubtitleTools(registry);
+    registerExtraMediaTools(registry);
+    registerExtraMiscTools(registry);
 }
 
 QString aiTempDir()

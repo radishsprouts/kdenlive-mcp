@@ -5,7 +5,9 @@
 #pragma once
 
 #include <QColor>
+#include <QList>
 #include <QString>
+#include <QStringList>
 
 /** @file
  * タイトルクリップの xml（kdenlivetitle）を、文字とスタイルから組み立てる。title_add が使う。
@@ -14,9 +16,43 @@
 
 namespace AiControl {
 
+/** 文字のほかに置く図形・画像 */
+struct TitleItem
+{
+    /** rect / ellipse / image / svg */
+    QString type{QStringLiteral("rect")};
+    double x{0};
+    double y{0};
+    double w{100};
+    double h{100};
+    QColor color{255, 255, 255, 255}; // 塗り
+    QColor penColor;                  // 枠線の色（無効でなし）
+    double penWidth{0};
+    /** グラデーション "#aarrggbb;#aarrggbb;位置%;位置%;角度"（塗りの代わり） */
+    QString gradient;
+    double radius{0}; // 角丸（rect）
+    QString url;      // image / svg のファイル
+    double rotation{0};
+};
+
 /** タイトルの組み立ての入力。値が「未指定」の項目はスタイルの既定値で埋める */
 struct TitleSpec
 {
+    /** 文字の後ろ・前に置く図形や画像。文字より下に並べる */
+    QList<TitleItem> items;
+    /** 文字のグラデーション "#aarrggbb;#aarrggbb;位置%;位置%;角度"。空でなし */
+    QString gradient;
+    /** タイプライター "step;mode;sigma;seed"（mode 1=文字 2=単語 3=行）。空でなし */
+    QString typewriter;
+    /** 文字の中心回りの回転（度） */
+    double rotation{0};
+    /** 動き。"x,y,w,h" の開始と終了の表示範囲（画面ピクセル）。空は動かさない */
+    QString viewStart;
+    QString viewEnd;
+    /** テンプレート（kdenlivetitle の xml 本文）。空でなければ %s を texts で順に置き換えて返す */
+    QString templateXml;
+    QStringList texts;
+
     QString text;
     /** 2 行目の小さな文字（lower_third だけ使う。空なら出さない） */
     QString subtext;

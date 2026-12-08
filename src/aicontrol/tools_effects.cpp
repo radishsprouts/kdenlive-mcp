@@ -500,9 +500,15 @@ ToolResult fade(const QJsonObject &args)
     if (side != QLatin1String("in") && side != QLatin1String("out")) {
         return ToolResult::fail(Code::BadArgument, QStringLiteral("side は \"in\"（フェードイン）か \"out\"（フェードアウト）にしてください"));
     }
-    const TimeArg duration = readTime(args, QStringLiteral("duration"));
+    const bool remove = argBool(args, QStringLiteral("remove"), false);
+    TimeArg duration = readTime(args, QStringLiteral("duration"));
     if (!duration.valid()) {
         return ToolResult::fail(Code::BadArgument, duration.error);
+    }
+    if (remove) {
+        // remove: true は duration: 0 と同じ（フェードを消す）
+        duration.present = true;
+        duration.frames = 0;
     }
     if (!duration.present) {
         return ToolResult::fail(Code::BadArgument,
@@ -1041,14 +1047,15 @@ void registerEffectTools(ToolRegistry &registry)
         ToolDef d;
         d.name = QStringLiteral("fade");
         d.description = QStringLiteral("クリップの頭のフェードイン・終わりのフェードアウトを付ける・変える・消す（映像は黒から・黒へ、音声は音量）。映像と音声"
-                                       "がグループの時は相方にも付く。duration=0 で消す");
-        d.inputSchema =
-            Schema::object({{QStringLiteral("clip_id"), Schema::integer(QStringLiteral("timeline_state の clip_id"))},
-                            {QStringLiteral("side"), Schema::enumStr({QStringLiteral("in"), QStringLiteral("out")}, QStringLiteral("in は頭、out は終わり"))},
-                            {QStringLiteral("duration"),
-                             Schema::num(QStringLiteral("フェードの長さ（秒。duration_frame も可）。クリップより長い時はクリップの長さになる。0 で消す"))},
-                            {QStringLiteral("with_partner"), Schema::boolean(QStringLiteral("映像と音声の相方にも付ける。省略は true"))}},
-                           {QStringLiteral("clip_id"), QStringLiteral("side"), QStringLiteral("duration")});
+                                       "がグループの時は相方にも付く。duration=0 か remove=true で消す");
+        d.inputSchema = Schema::object(
+            {{QStringLiteral("clip_id"), Schema::integer(QStringLiteral("timeline_state の clip_id"))},
+             {QStringLiteral("side"), Schema::enumStr({QStringLiteral("in"), QStringLiteral("out")}, QStringLiteral("in は頭、out は終わり"))},
+             {QStringLiteral("duration"),
+              Schema::num(QStringLiteral("フェードの長さ（秒。duration_frame も可）。クリップより長い時はクリップの長さになる。0 で消す"))},
+             {QStringLiteral("remove"), Schema::boolean(QStringLiteral("true でフェードを消す（duration: 0 と同じ。この時 duration は省略できる）"))},
+             {QStringLiteral("with_partner"), Schema::boolean(QStringLiteral("映像と音声の相方にも付ける。省略は true"))}},
+            {QStringLiteral("clip_id"), QStringLiteral("side")});
         d.edits = true;
         d.undoTitle = QStringLiteral("フェードを変える");
         d.sync = fade;
