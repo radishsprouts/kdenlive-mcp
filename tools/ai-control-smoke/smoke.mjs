@@ -1406,6 +1406,11 @@ async function work6b({ workDir, histCount }) {
   } else {
     record('mask_object (GPU の cuda:0 でマスクを作る)', mk.data.device === 'cuda:0' && !!mk.data.mask_file && existsSync(mk.data.mask_file), JSON.stringify(mk.data).slice(0, 300));
   }
+  if (!mk.isError) {
+    // SAM2 の環境がある時だけ走る試験: 枠（box）の指定でも GPU でマスクができる
+    const mkBox = await call('mask_object', { bin_id: av.bin_id, in: 0, out: 1, boxes: [{ frame: 0, x1: 400, y1: 200, x2: 800, y2: 500 }], name: 'smoke-mask-box' });
+    record('mask_object (box 指定でも GPU の cuda:0 でマスクを作る)', !mkBox.isError && mkBox.data.device === 'cuda:0' && !!mkBox.data.mask_file && existsSync(mkBox.data.mask_file), JSON.stringify(mkBox.data).slice(0, 300) || mkBox.text.slice(0, 300));
+  }
   await expectError('mask_object (無い素材は NOT_FOUND)', 'mask_object', { bin_id: '99999', points: [{ x: 1, y: 1 }] }, 'NOT_FOUND');
   await expectError('mask_object (最初のフレームに指定が無いは拒否)', 'mask_object', { bin_id: av.bin_id, points: [{ frame: 5, x: 10, y: 10 }] }, 'BAD_ARGUMENT');
 

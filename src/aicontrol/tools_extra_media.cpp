@@ -25,12 +25,16 @@
 
 #include <mlt++/Mlt.h>
 
+#include <KConfig>
+#include <KConfigGroup>
+
 #include <QDir>
 #include <QDomDocument>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
 #include <QReadWriteLock>
+#include <QStandardPaths>
 #include <QTemporaryFile>
 #include <QTimer>
 #include <QUuid>
@@ -549,6 +553,39 @@ void audioAlign(const QJsonObject &args, ToolReply reply)
 
 // ---- mask_object ----
 
+/** 使う SAM2 のモデル（.pt）。画面の設定（samModelFile）が有効ならそれを使い（設定の値は書き換えない）、
+ *  空か実在しない時は、画面の設定と同じ置き場（SamInterface::getInstalledModels = AppDataLocation/sam2models の *.pt）から選ぶ。
+ *  大きいモデル（large）を優先し、無ければ名前順で最初の .pt を使う */
+static QString samModelToUse(SamInterface &sam)
+{
+    const QString configured = KdenliveSettings::samModelFile();
+    if (!configured.isEmpty() && QFile::exists(configured)) {
+        return configured;
+    }
+    QStringList models = sam.getInstalledModels();
+    models.sort();
+    for (const QString &m : std::as_const(models)) {
+        if (QFileInfo(m).completeBaseName().contains(QLatin1String("large"), Qt::CaseInsensitive)) {
+            return m;
+        }
+    }
+    return models.isEmpty() ? QString() : models.first();
+}
+
+/** モデルのファイルに対応する SAM2 の設定名（SamInterface::configForModel と同じ引き方。そちらは samModelFile 固定なので、ファイルを渡せる形にしたもの） */
+static QString samConfigFor(const QString &modelFile)
+{
+    KConfig conf(QStringLiteral("sammodelsinfo.rc"), KConfig::CascadeConfig, QStandardPaths::AppDataLocation);
+    KConfigGroup group(&conf, QStringLiteral("models"));
+    const QMap<QString, QString> values = group.entryMap();
+    for (auto i = values.constBegin(); i != values.constEnd(); ++i) {
+        if (QFileInfo(i.value()).completeBaseName() == QFileInfo(modelFile).completeBaseName()) {
+            return i.key();
+        }
+    }
+    return QString();
+}
+
 /** 物体の切り抜き（SAM2）の 1 回分の仕事。画面を使わず、画面と同じ手順で動かす */
 class MaskJob : public QObject
 {
@@ -637,7 +674,7 @@ public:
         SamInterface sam;
         const QString python = sam.venvPythonExecs().python;
         const QString script = sam.getScript(QStringLiteral("automask/sam-objectmask.py"));
-        const QString model = KdenliveSettings::samModelFile();
+        const QString model = samModelToUse(sam);
         // GPU 専用。デバイスは必ず cuda:0 を渡す。CPU では動かさない
         QStringList args = {script,
                             QStringLiteral("-I"),
@@ -649,7 +686,7 @@ public:
                             QStringLiteral("-M"),
                             model,
                             QStringLiteral("-C"),
-                            SamInterface::configForModel(),
+                            samConfigFor(model),
                             QStringLiteral("-D"),
                             QStringLiteral("cuda:0"),
                             QStringLiteral("--border"),
@@ -866,7 +903,7 @@ void maskObject(const QJsonObject &args, ToolReply reply)
     }
     // 環境の確認（SAM2 の Python とモデル）。引数の誤りを先に返したいので、引数の検査の後に置く
     SamInterface sam;
-    if (sam.venvPythonExecs().python.isEmpty() || KdenliveSettings::samModelFile().isEmpty() || !QFile::exists(KdenliveSettings::samModelFile())) {
+    if (sam.venvPythonExecs().python.isEmpty() || samModelToUse(sam).isEmpty()) {
         reply(ToolResult::fail(Code::NotReady,
                                QStringLiteral("物体の切り抜き（SAM2）の環境がありません。設定の「プラグイン」で SAM2 の Python 環境とモデルを入れてください。"
                                               "この機械の GPU で動く PyTorch が入っていることも要ります（CPU では動かしません）")));
