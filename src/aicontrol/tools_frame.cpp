@@ -632,6 +632,17 @@ ToolResult toolMonitorOverlay(const QJsonObject &args)
         return ToolResult::fail(Code::BadArgument,
                                 QStringLiteral("compare（比較の分割表示）はプロジェクトモニターだけです。monitor は project にしてください"));
     }
+    if (args.contains(QStringLiteral("clip_id")) && !args.contains(QStringLiteral("compare"))) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("clip_id は compare と一緒に指定してください（比較するクリップの指定です）"));
+    }
+    if (args.contains(QStringLiteral("clip_id")) && argBool(args, QStringLiteral("compare"))) {
+        auto tl = pCore->projectManager()->getTimeline();
+        const int clipId = argInt(args, QStringLiteral("clip_id"), -1);
+        if (!tl || !tl->isClip(clipId) || tl->getClipTrackId(clipId) == -1) {
+            return ToolResult::fail(
+                Code::NotFound, QStringLiteral("clip_id=%1 のクリップがタイムラインにありません。timeline_state で clip_id を確かめてください").arg(clipId));
+        }
+    }
     if (proxy) {
         if (args.contains(QStringLiteral("safe_zone"))) {
             proxy->setShowSafezone(argBool(args, QStringLiteral("safe_zone")));
@@ -664,13 +675,57 @@ ToolResult toolMonitorOverlay(const QJsonObject &args)
             monitor->switchMonitorInfo(b.bit);
         }
     }
+    bool comparePending = false;
     if (args.contains(QStringLiteral("compare"))) {
         const bool want = argBool(args, QStringLiteral("compare"));
-        if (want != monitor->effectSceneDisplayed(SceneType::MonitorSceneSplit)) {
-            monitor->slotSwitchCompare(want);
+        // 表示の切り替えは非同期（Monitor::loadQmlScene が今の root を deleteLater し、表示の種類を一旦「なし」にする）。
+        // 呼んだ直後に effectSceneDisplayed で見ても切り替わっていないので、切り替わる条件を先に確かめ、
+        // 切り替えが始まった（Split か、途中の None）ことで成功とする
+        const bool displayed = monitor->effectSceneDisplayed(SceneType::MonitorSceneSplit);
+        const bool transitioning = monitor->effectSceneDisplayed(SceneType::MonitorSceneNone);
+        if (want && !displayed && !transitioning) {
+            if (!pCore->window()) {
+                return ToolResult::fail(Code::Failed, QStringLiteral("メインウィンドウがありません"));
+            }
+            if (args.contains(QStringLiteral("clip_id"))) {
+                // 比較は「エフェクトスタックに開いているタイムラインのクリップ」に対して作られる。そのクリップを選んでから切り替える
+                auto tl = pCore->projectManager()->getTimeline();
+                tl->requestClearSelection();
+                if (!tl->requestSetSelection({argInt(args, QStringLiteral("clip_id"), -1)})) {
+                    return ToolResult::fail(Code::Failed, QStringLiteral("クリップを選択できませんでした（ロックされたトラックのクリップなど）"));
+                }
+            }
+            const ObjectId owner = pCore->window()->effectStackOwner();
+            if (owner.type != KdenliveObjectType::TimelineClip) {
+                return ToolResult::fail(Code::Failed, QStringLiteral("エフェクトスタックに開いているのがタイムラインのクリップではないので、比較にできません。"
+                                                                     "clip_id にエフェクトを付けたクリップを指定してください"));
+            }
+            if (args.contains(QStringLiteral("clip_id")) && owner.itemId != argInt(args, QStringLiteral("clip_id"), -1)) {
+                return ToolResult::fail(Code::Failed, QStringLiteral("clip_id=%1 のクリップがエフェクトスタックに開かれていません（開いているのは clip_id=%2）")
+                                                          .arg(argInt(args, QStringLiteral("clip_id"), -1))
+                                                          .arg(owner.itemId));
+            }
+            Mlt::Filter probe(pCore->getProjectProfile(), "frei0r.alphagrad");
+            if (!probe.is_valid()) {
+                return ToolResult::fail(Code::Failed, QStringLiteral("比較に要る frei0r.alphagrad が使えません（frei0r が入っていません）"));
+            }
+            monitor->slotSwitchCompare(true);
+            if (!monitor->effectSceneDisplayed(SceneType::MonitorSceneSplit) && !monitor->effectSceneDisplayed(SceneType::MonitorSceneNone)) {
+                // 切り替えが始まらなかった時に、成功のふりをしない
+                return ToolResult::fail(Code::Failed, QStringLiteral("比較の分割表示への切り替えが始まりませんでした"));
+            }
+        } else if (!want && (displayed || transitioning)) {
+            // 切り替えの途中でも、timeline 側の removeSplitOverlay は重ねて呼んでも安全で、loadQmlScene は次の表示を上書きするだけ
+            monitor->slotSwitchCompare(false);
         }
+        // 切り替えが終わっていなければ、少し後に終わる（monitor_overlay を引数なしで呼んで compare を見る）
+        comparePending = monitor->effectSceneDisplayed(SceneType::MonitorSceneSplit) != want;
     }
-    return ToolResult::ok(overlayState(monitor, clip));
+    QJsonObject state = overlayState(monitor, clip);
+    if (!clip && args.contains(QStringLiteral("compare"))) {
+        state.insert(QStringLiteral("compare_pending"), comparePending);
+    }
+    return ToolResult::ok(state);
 }
 
 ToolResult toolThemeSet(const QJsonObject &args)
@@ -966,18 +1021,25 @@ void registerFrameTools(ToolRegistry &registry)
         d.description =
             QStringLiteral("モニターのガイドの重ね表示を読む・変える（セーフエリア・グリッド・ガイドの種類・情報の重ね表示・比較の分割表示）。"
                            "引数なしで今の状態を返す。付けた引数だけ変える。いずれも画面の見え方の設定で、プロジェクトや書き出しの結果は変わらない");
-        d.inputSchema =
-            object({{QStringLiteral("monitor"), enumStr({QStringLiteral("project"), QStringLiteral("clip")}, QStringLiteral("対象のモニター。省略は project"))},
-                    {QStringLiteral("safe_zone"), boolean(QStringLiteral("セーフエリアを重ねる"))},
-                    {QStringLiteral("grid"), boolean(QStringLiteral("グリッドを重ねる（両方のモニターで共通）"))},
-                    {QStringLiteral("guides"), integerRange(QStringLiteral("ガイドの種類 0（なし）〜5。利用者の画面の切り替えと同じ順"), 0, 5)},
-                    {QStringLiteral("info"), boolean(QStringLiteral("情報（ルーラー）の重ね表示"))},
-                    {QStringLiteral("timecode"), boolean(QStringLiteral("タイムコードの重ね表示"))},
-                    {QStringLiteral("markers"), boolean(QStringLiteral("マーカーの重ね表示"))},
-                    {QStringLiteral("audio_waveform"), boolean(QStringLiteral("音の波形の重ね表示"))},
-                    {QStringLiteral("playback_fps"), boolean(QStringLiteral("再生のフレームレートの重ね表示"))},
-                    {QStringLiteral("clip_jobs"), boolean(QStringLiteral("クリップのジョブの重ね表示"))},
-                    {QStringLiteral("compare"), boolean(QStringLiteral("比較の分割表示（エフェクトの有無を左右に並べる。プロジェクトモニターだけ）"))}});
+        d.inputSchema = object(
+            {{QStringLiteral("monitor"), enumStr({QStringLiteral("project"), QStringLiteral("clip")}, QStringLiteral("対象のモニター。省略は project"))},
+             {QStringLiteral("safe_zone"), boolean(QStringLiteral("セーフエリアを重ねる"))},
+             {QStringLiteral("grid"), boolean(QStringLiteral("グリッドを重ねる（両方のモニターで共通）"))},
+             {QStringLiteral("guides"), integerRange(QStringLiteral("ガイドの種類 0（なし）〜5。利用者の画面の切り替えと同じ順"), 0, 5)},
+             {QStringLiteral("info"), boolean(QStringLiteral("情報（ルーラー）の重ね表示"))},
+             {QStringLiteral("timecode"), boolean(QStringLiteral("タイムコードの重ね表示"))},
+             {QStringLiteral("markers"), boolean(QStringLiteral("マーカーの重ね表示"))},
+             {QStringLiteral("audio_waveform"), boolean(QStringLiteral("音の波形の重ね表示"))},
+             {QStringLiteral("playback_fps"), boolean(QStringLiteral("再生のフレームレートの重ね表示"))},
+             {QStringLiteral("clip_jobs"), boolean(QStringLiteral("クリップのジョブの重ね表示"))},
+             {QStringLiteral("compare"),
+              boolean(QStringLiteral(
+                  "比較の分割表示（エフェクトの有無を左右に並べる。プロジェクトモニターだけ）。"
+                  "true にするには比べるクリップが要るので clip_id も指定する（clip_id なしなら、エフェクトスタックに開いているタイムラインのクリップが対象。"
+                  "それが無ければ失敗を返す）。切り替えは少し後に終わり、返り値の compare_pending が true の間は途中。"
+                  "終わったかは monitor_overlay を引数なしで呼んで compare を見る"))},
+             {QStringLiteral("clip_id"),
+              integer(QStringLiteral("compare=true で比べるクリップ（タイムラインのクリップ。エフェクトを付けたもの）。選択も切り替わる"))}});
         d.sync = toolMonitorOverlay;
         d.needsProject = false;
         registry.add(std::move(d));

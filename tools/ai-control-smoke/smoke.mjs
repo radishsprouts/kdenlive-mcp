@@ -1585,6 +1585,19 @@ async function workFixes({ workDir, tokenValue }) {
   await expectOk('monitor_overlay (元へ戻す)', 'monitor_overlay', { safe_zone: s0.safe_zone, grid: s0.grid, guides: s0.guides, timecode: s0.timecode }, (d) =>
     d.safe_zone === s0.safe_zone && d.grid === s0.grid && d.guides === s0.guides && d.timecode === s0.timecode ? null : JSON.stringify(d).slice(0, 300));
   await expectError('monitor_overlay (clip に compare は拒否)', 'monitor_overlay', { monitor: 'clip', compare: true }, 'BAD_ARGUMENT');
+  await expectError('monitor_overlay (compare に無い clip_id は NOT_FOUND)', 'monitor_overlay', { compare: true, clip_id: 999999 }, 'NOT_FOUND');
+  // 切り替えは非同期なので、false にした後は compare_pending が false になるまで読み直して compare が false になることを見る
+  await expectOk('monitor_overlay (compare=false は成功する)', 'monitor_overlay', { compare: false }, (d) =>
+    typeof d.compare_pending === 'boolean' ? null : JSON.stringify(d).slice(0, 200));
+  {
+    let settled = false;
+    for (let i = 0; i < 20 && !settled; i++) {
+      const r = await call('monitor_overlay', {});
+      settled = !!r.data && r.data.compare === false;
+      if (!settled) await new Promise((res) => setTimeout(res, 250));
+    }
+    record('monitor_overlay (compare=false の後、読み直すと compare が false)', settled, settled ? '' : 'compare が false にならなかった');
+  }
   const th = await expectOk('theme_set (一覧)', 'theme_set', {}, (d) => (Array.isArray(d.themes) && d.themes.length > 0 && d.current ? null : JSON.stringify(d).slice(0, 200)));
   await expectError('theme_set (無い名前は拒否)', 'theme_set', { name: 'no-such-theme' }, 'BAD_ARGUMENT');
   await expectOk('theme_set (今のテーマを選び直す)', 'theme_set', { name: th.data.current }, (d) => (d.current === th.data.current ? null : JSON.stringify(d).slice(0, 200)));
