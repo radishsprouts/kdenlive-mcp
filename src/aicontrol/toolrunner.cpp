@@ -11,7 +11,11 @@
 #include "timeline2/model/timelineitemmodel.hpp"
 
 #include <QApplication>
+#include <QJsonArray>
+#include <QLabel>
+#include <QMessageBox>
 #include <QProgressDialog>
+#include <QPushButton>
 #include <QUndoCommand>
 #include <QWidget>
 
@@ -23,6 +27,34 @@ ServerInfo &serverInfo()
     return info;
 }
 
+/** ショートカットの「&」を除いたボタンの文字 */
+static QString plainButtonText(const QAbstractButton *button)
+{
+    QString text = button->text();
+    text.remove(QLatin1Char('&'));
+    return text.trimmed();
+}
+
+QList<QPushButton *> dialogButtons(QWidget *dialog)
+{
+    QList<QPushButton *> out;
+    if (!dialog) {
+        return out;
+    }
+    const QList<QPushButton *> all = dialog->findChildren<QPushButton *>();
+    for (QPushButton *button : all) {
+        if (button->isVisible() && !plainButtonText(button).isEmpty()) {
+            out.append(button);
+        }
+    }
+    return out;
+}
+
+QString dialogButtonText(const QPushButton *button)
+{
+    return plainButtonText(button);
+}
+
 QJsonObject dialogInfo()
 {
     QJsonObject info;
@@ -31,6 +63,28 @@ QJsonObject dialogInfo()
     if (modal) {
         info.insert(QStringLiteral("title"), modal->windowTitle());
         info.insert(QStringLiteral("class"), QString::fromLatin1(modal->metaObject()->className()));
+        // 本文: QMessageBox は本文と補足、それ以外は見えているラベルの文字
+        QStringList texts;
+        if (auto *box = qobject_cast<QMessageBox *>(modal)) {
+            texts << box->text();
+            if (!box->informativeText().isEmpty()) {
+                texts << box->informativeText();
+            }
+        } else {
+            const QList<QLabel *> labels = modal->findChildren<QLabel *>();
+            for (const QLabel *label : labels) {
+                if (label->isVisible() && !label->text().trimmed().isEmpty()) {
+                    texts << label->text().trimmed();
+                }
+            }
+        }
+        info.insert(QStringLiteral("text"), texts.join(QLatin1Char('\n')));
+        QJsonArray buttons;
+        const QList<QPushButton *> found = dialogButtons(modal);
+        for (const QPushButton *button : found) {
+            buttons.append(dialogButtonText(button));
+        }
+        info.insert(QStringLiteral("buttons"), buttons);
     }
     return info;
 }

@@ -19,6 +19,9 @@
  * ツールの定義（ToolDef）・結果（ToolResult）・JSON Schema の組み立て・時刻の引数の読み取りを持つ。
  */
 
+class QPushButton;
+class QWidget;
+
 namespace AiControl {
 
 /** 失敗の符号。structuredContent の code に入る */
@@ -211,6 +214,9 @@ bool projectLoading();
 std::optional<ToolResult> checkProject();
 /** 開いているモーダルなダイアログ。{open, title, class} */
 QJsonObject dialogInfo();
+/** 開いているモーダルなダイアログのボタン（見えているもの）。dialog_respond が押す対象 */
+QList<QPushButton *> dialogButtons(QWidget *dialog);
+QString dialogButtonText(const QPushButton *button);
 /** DIALOG_OPEN の失敗結果 */
 ToolResult dialogOpenResult();
 /** 同期ツールを実行する。edits なら undo のマクロ（題名「AI: …」）で包み、失敗なら取り消す。例外は FAILED にする */

@@ -766,7 +766,14 @@ void GuidesList::updateFilter(QList<int> categories)
             const QString binId = markerModel->ownerId();
             if (!binId.isEmpty()) {
                 auto clip = pCore->projectItemModel()->getClipByBinID(binId);
-                clip->getFilteredMarkerModel()->slotSetFilters(categories);
+                if (clip) {
+                    clip->getFilteredMarkerModel()->slotSetFilters(categories);
+                } else {
+                    // bin にまだ（もう）登録されていないクリップ（作成直後・取り消しで外れた直後）。表示中のモデルへそのまま適用する
+                    if (m_sortModel) {
+                        m_sortModel->slotSetFilters(categories);
+                    }
+                }
                 m_lastSelectedMarkerCategories = categories;
             }
         }

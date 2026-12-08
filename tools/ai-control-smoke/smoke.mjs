@@ -243,7 +243,7 @@ async function main() {
   }
   // tools/list
   const expectedTools = [
-    'kdenlive_status', 'app_quit', 'project_profiles', 'project_new', 'project_open', 'project_save', 'media_import', 'media_add_color',
+    'kdenlive_status', 'dialog_respond', 'app_quit', 'project_profiles', 'project_new', 'project_open', 'project_save', 'media_import', 'media_add_color',
     'media_list', 'media_info', 'track_list', 'track_add', 'track_mute', 'timeline_insert', 'timeline_move', 'timeline_trim', 'timeline_cut',
     'timeline_delete', 'timeline_speed', 'build_sequence', 'timeline_state', 'guide_add', 'undo', 'redo', 'history', 'batch',
     // タイトルと効果
@@ -425,6 +425,24 @@ async function main() {
   await expectError('title_add (text が空は拒否)', 'title_add', { text: '', track_id: v2, position: 50 }, 'BAD_ARGUMENT');
   await expectError('title_add (無いトラックは NOT_FOUND)', 'title_add', { text: 'x', track_id: 999999, position: 50 }, 'NOT_FOUND');
   await expectError('title_add (style 不正は拒否)', 'title_add', { text: 'x', track_id: v2, position: 50, style: 'nothing' }, 'BAD_ARGUMENT');
+  // 置く先に他のクリップがある時は、ビンへ作る前に FAILED で断る（作ってから取り消すと、後から届く画面の更新が消えたクリップを触って落ちた）
+  await expectError('title_add (他のクリップと重なる位置は FAILED。落ちない)', 'title_add', {
+    text: '障害物走　大逆転！', track_id: v2, position: 31, duration: 2, weight: 900, font_size: 180, color: '#ffe600', outline_width: 14, shadow: true,
+  }, 'FAILED');
+  await expectOk('title_add の失敗の後も窓口が生きている', 'kdenlive_status', {}, (d) => (d.app?.pid ? null : 'pid が無い'));
+  // 同時に 2 つ呼んでも、落ちずに順に処理される（窓口はツールを 1 本ずつ実行する）
+  const both = await Promise.all([
+    call('title_add', { text: '同時1', track_id: v2, position: 600, duration: 2 }),
+    call('title_add', { text: '同時2', track_id: v2, position: 604, duration: 2 }),
+  ]);
+  record('title_add を同時に 2 つ呼ぶと、どちらも成功する', both.every((r) => !r.isError && r.data.clip_id >= 0),
+    both.map((r) => (r.isError ? r.text.slice(0, 120) : `clip_id=${r.data.clip_id}`)).join(' / '));
+  // ダイアログ
+  await expectOk('kdenlive_status の dialog に本文とボタンの欄がある（閉じている時は open=false）', 'kdenlive_status', {},
+    (d) => (d.dialog?.open === false ? null : `dialog=${JSON.stringify(d.dialog)}`));
+  await expectError('dialog_respond (ダイアログが無ければ NOT_FOUND)', 'dialog_respond', { button: 'OK' }, 'NOT_FOUND');
+  // ダイアログが無い時は、引数より先に NOT_FOUND を返す（押す相手が無い）
+  await expectError('dialog_respond (button が無くてもダイアログが無ければ NOT_FOUND)', 'dialog_respond', {}, 'NOT_FOUND');
 
   // ---- トランジション ----
   const seqIds = (seq.data.placed ?? []).map((p) => p.clip_id);

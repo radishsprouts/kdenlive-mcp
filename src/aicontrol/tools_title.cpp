@@ -21,6 +21,7 @@
 #include "project/projectmanager.h"
 #include "timeline2/model/timelineitemmodel.hpp"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QDomDocument>
 #include <QElapsedTimer>
@@ -404,6 +405,18 @@ ToolResult titleAdd(const QJsonObject &args)
         return ToolResult::fail(Code::BadArgument, QStringLiteral("duration は 1 フレーム以上にしてください"));
     }
 
+    // 置く先が空いているかを、ビンへクリップを作る前に確かめる。作ってから置けないと分かると、取り消しでビンのクリップが消え、
+    // 後から届く画面の更新（ビンの選択・エフェクトの表示・ガイド一覧）が、もう無いクリップを参照して Kdenlive が落ちる
+    if (!tl->getItemsInRange(trackId, position.frames, position.frames + frames - 1, false).empty()) {
+        return ToolResult::fail(
+            Code::Failed,
+            QStringLiteral(
+                "タイトルを置けませんでした。track_id=%1 の %2 フレームから %3 フレームの間に他のクリップがあります。位置か track_id を変えてください")
+                .arg(trackId)
+                .arg(position.frames)
+                .arg(frames));
+    }
+
     QString error;
     QString usedFont;
     const QString xml = buildTitleXml(spec, frames, &usedFont, &error);
@@ -442,13 +455,21 @@ ToolResult titleAdd(const QJsonObject &args)
         loop.exec(QEventLoop::ExcludeUserInputEvents | QEventLoop::ExcludeSocketNotifiers);
         state->loop = nullptr;
     }
+    // 失敗して取り消す時に備え、キューに積まれた画面の更新（ビンの選択に続くエフェクト・モニター・ガイド一覧の更新）を、クリップが残っている間に済ませる
+    auto settleUi = []() {
+        for (int i = 0; i < 3; ++i) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents | QEventLoop::ExcludeSocketNotifiers);
+        }
+    };
     auto bin = model->getClipByBinID(binId);
     if (!state->done || !bin || !bin->statusReady()) {
+        settleUi();
         return ToolResult::fail(Code::NotReady, QStringLiteral("タイトルのクリップの読み込みが 10 秒で終わりませんでした。もう一度呼んでください"));
     }
 
     int clipId = -1;
     if (!tl->requestClipInsertion(binId, trackId, position.frames, clipId, true, true, false) || clipId < 0) {
+        settleUi();
         return ToolResult::fail(
             Code::Failed, QStringLiteral("タイトルを置けませんでした。位置が他のクリップと重なっている、またはトラックがロックされている可能性があります"));
     }
@@ -763,6 +784,7 @@ void registerTitleTools(ToolRegistry &registry)
         }
         d.inputSchema = Schema::object(props, {QStringLiteral("track_id"), QStringLiteral("position")});
         d.edits = true;
+        d.needsProject = true; // プロジェクトが無い・読み込み中は、タイムラインを触る前に NO_PROJECT / BUSY で返す
         d.undoTitle = QStringLiteral("タイトルを追加");
         d.sync = titleAdd;
         registry.add(std::move(d));

@@ -23,8 +23,10 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QPointer>
 #include <QProgressDialog>
+#include <QPushButton>
 #include <QTimer>
 #include <QUndoStack>
 #include <QUrl>
@@ -146,6 +148,48 @@ std::optional<ToolResult> guardUnsaved(const QJsonObject &args, const QString &w
         doc->setModified(false);
     }
     return std::nullopt;
+}
+
+// ---- dialog_respond ----
+
+/** 開いているモーダルなダイアログのボタンを、名前で押す。どれを押すかは呼ぶ側が決める（自動では選ばない） */
+ToolResult toolDialogRespond(const QJsonObject &args)
+{
+    QWidget *modal = QApplication::activeModalWidget();
+    if (!modal) {
+        return ToolResult::fail(Code::NotFound, QStringLiteral("開いているダイアログがありません。kdenlive_status の dialog.open で確かめてください"));
+    }
+    const QString wanted = args.value(QStringLiteral("button")).toString().remove(QLatin1Char('&')).trimmed();
+    const QList<QPushButton *> buttons = dialogButtons(modal);
+    QJsonArray names;
+    QPushButton *target = nullptr;
+    for (QPushButton *button : buttons) {
+        names.append(dialogButtonText(button));
+        if (!target && dialogButtonText(button).compare(wanted, Qt::CaseInsensitive) == 0) {
+            target = button;
+        }
+    }
+    QJsonObject extra;
+    extra.insert(QStringLiteral("dialog"), dialogInfo());
+    if (!target) {
+        return ToolResult::fail(Code::BadArgument,
+                                QStringLiteral("ボタン「%1」はこのダイアログにありません。dialog.buttons の名前をそのまま指定してください").arg(wanted), extra);
+    }
+    if (!target->isEnabled()) {
+        return ToolResult::fail(Code::Failed, QStringLiteral("ボタン「%1」は今は押せません（無効になっています）").arg(wanted), extra);
+    }
+    // click() はダイアログを閉じて、ダイアログを開いた側の処理をその場で続けさせる。応答を返し終えてから押す
+    QPointer<QPushButton> guard(target);
+    QTimer::singleShot(0, target, [guard]() {
+        if (guard) {
+            guard->click();
+        }
+    });
+    QJsonObject data;
+    data.insert(QStringLiteral("clicked"), dialogButtonText(target));
+    data.insert(QStringLiteral("dialog_title"), modal->windowTitle());
+    data.insert(QStringLiteral("buttons"), names);
+    return ToolResult::ok(data, QStringLiteral("ボタン「%1」を押します。結果は kdenlive_status で確かめてください").arg(dialogButtonText(target)));
 }
 
 // ---- kdenlive_status ----
@@ -604,6 +648,25 @@ void registerProjectTools(ToolRegistry &registry)
         d.readOnly = true;
         d.needsProject = false;
         d.sync = toolStatus;
+        registry.add(d);
+    }
+    {
+        ToolDef d;
+        d.name = QStringLiteral("dialog_respond");
+        d.description = QStringLiteral("開いているダイアログ（kdenlive_status の dialog に題名・本文・ボタンの名前が出る）のボタンを、名前で押す。"
+                                       "起動時の「File Recovery」（Auto-saved file exists. Do you want to recover "
+                                       "now?）のように、開いている間は他の編集ツールが DIALOG_OPEN / BUSY になるダイアログを閉じるのに使う。"
+                                       "どのボタンを押すか（回復する・しないなど）は自動では決めない。本文を読んで、呼ぶ側が選ぶ。"
+                                       "押した後の結果（ダイアログが閉じたか、次のダイアログが出たか）は kdenlive_status で確かめる");
+        d.inputSchema = object(
+            {{QStringLiteral("button"), str(QStringLiteral("押すボタンの名前（kdenlive_status の dialog.buttons のとおり。大文字小文字は区別しない）"))}},
+            {QStringLiteral("button")});
+        // ダイアログが開いていても答える必要があるので readOnly 扱い（ディスパッチャーがモーダルの間も受け付ける）。実際にはボタンを押すので sideEffects
+        // を付ける
+        d.readOnly = true;
+        d.sideEffects = true;
+        d.needsProject = false;
+        d.sync = toolDialogRespond;
         registry.add(d);
     }
     {
