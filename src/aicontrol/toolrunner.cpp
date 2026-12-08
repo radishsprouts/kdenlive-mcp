@@ -35,11 +35,15 @@ QJsonObject dialogInfo()
     return info;
 }
 
-/** プロジェクトを読み込み中か（起動時の自動オープン・project_open の最中） */
-static bool projectLoading()
+/** プロジェクトを読み込み中か（起動時の自動オープン・project_open・メニューから開く操作の最中。古い文書を閉じてから新しい文書が立つまでの文書が無い間も含む）
+ */
+bool projectLoading()
 {
     if (!pCore || !pCore->projectManager()) {
         return false;
+    }
+    if (pCore->projectManager()->isOpeningFile()) {
+        return true;
     }
     KdenliveDoc *doc = pCore->projectManager()->current();
     return doc && doc->loading;
@@ -70,6 +74,12 @@ ToolResult dialogOpenResult()
 
 std::optional<ToolResult> checkProject()
 {
+    if (projectLoading()) {
+        QJsonObject extra;
+        extra.insert(QStringLiteral("retry_after_seconds"), 2);
+        return ToolResult::fail(
+            Code::Busy, QStringLiteral("プロジェクトの読み込み中です。利用者の操作は要りません。2 秒ほど待ってから同じ呼び出しをやり直してください"), extra);
+    }
     if (!pCore || !pCore->projectManager() || !pCore->projectManager()->current()) {
         return ToolResult::fail(Code::NoProject, QStringLiteral("プロジェクトが開かれていません。project_new か project_open を先に呼んでください"));
     }

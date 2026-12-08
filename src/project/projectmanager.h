@@ -55,6 +55,10 @@ public:
      */
     virtual KdenliveDoc *current();
 
+    /** @brief True while openFile() is running (previous document closed, new one not yet loading). Lets the AI control server answer BUSY instead of
+     * NO_PROJECT. */
+    bool isOpeningFile() const { return m_openingFile > 0; }
+
     /** @brief Store command line args for later opening. */
     void init(const QUrl &projectUrl, const QStringList &clipList);
 
@@ -289,6 +293,7 @@ private:
     QTimer m_autoSaveTimer;
     int m_autoSaveChangeCount{0};
     QUrl m_startUrl;
+    int m_openingFile{0};
     QStringList m_loadClipsOnOpen;
     QMap<QString, QString> m_replacementPattern;
 

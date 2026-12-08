@@ -783,6 +783,17 @@ bool ProjectManager::isSupportedArchive(const QUrl &url)
 
 void ProjectManager::openFile(const QUrl &url)
 {
+    // Mark the whole opening as in progress (also covers the gap where no document exists)
+    struct OpeningGuard
+    {
+        int &counter;
+        explicit OpeningGuard(int &c)
+            : counter(c)
+        {
+            ++counter;
+        }
+        ~OpeningGuard() { --counter; }
+    } openingGuard(m_openingFile);
     // Make sure the url is a Kdenlive project file
     bool freshStart = m_project == nullptr;
     if (isSupportedArchive(url)) {

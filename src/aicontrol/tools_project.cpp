@@ -59,6 +59,8 @@ QJsonObject projectJson()
     KdenliveDoc *doc = (pCore && pCore->projectManager()) ? pCore->projectManager()->current() : nullptr;
     p.insert(QStringLiteral("open"), doc != nullptr);
     if (!doc) {
+        // 開く途中で文書が無い間も loading を true にする（app_wait_ready が準備完了と取り違えないため）
+        p.insert(QStringLiteral("loading"), projectLoading());
         return p;
     }
     p.insert(QStringLiteral("name"), doc->projectName());

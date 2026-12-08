@@ -205,6 +205,8 @@ QString renderJobOutput(const QString &jobId);
 
 // ---- ツールの実行 ----
 
+/** プロジェクトを読み込み中か（文書が無い間も含む） */
+bool projectLoading();
 /** プロジェクトが使える状態か。使えなければ返すべき失敗 */
 std::optional<ToolResult> checkProject();
 /** 開いているモーダルなダイアログ。{open, title, class} */

@@ -1519,6 +1519,26 @@ async function workFixes({ workDir, tokenValue }) {
   await expectOk('project_save (b へ)', 'project_save', { path: b }, () => (existsSync(b) ? null : 'ファイルが無い'));
   await expectError('project_save (既にある a へは overwrite 無しで拒否)', 'project_save', { path: a }, 'FAILED');
   await expectOk('project_save (overwrite: true で a へ)', 'project_save', { path: a, overwrite: true }, null);
+
+  // 境界と拒否: project_open の途中（文書が無い間）に並行して編集のツールを呼んでも NO_PROJECT を返さない（BUSY か成功だけ）
+  {
+    const seen = {};
+    let loadingFalseWithoutDoc = 0;
+    const openP = call('project_open', { path: b, force: true });
+    let finished = false;
+    openP.then(() => (finished = true), () => (finished = true));
+    for (let i = 0; i < 400 && !finished; i++) {
+      await new Promise((res) => setTimeout(res, 25));
+      const r = await call('timeline_state', {});
+      const key = r.isError ? (r.data.code ?? r.text.slice(0, 40)) : 'OK';
+      seen[key] = (seen[key] ?? 0) + 1;
+      const st = await call('kdenlive_status', {});
+      if (st.data.project && st.data.project.open === false && st.data.project.loading === false) loadingFalseWithoutDoc++;
+    }
+    const opened = await openP;
+    record('project_open 中の並行呼び出しで NO_PROJECT が出ない', !seen.NO_PROJECT && !opened.isError, `集計=${JSON.stringify(seen)}`);
+    record('文書が無い間も kdenlive_status の project.loading が true', loadingFalseWithoutDoc === 0, `loading=false の回数=${loadingFalseWithoutDoc}`);
+  }
   await expectOk('保存後に modified=false', 'kdenlive_status', {}, (d) => (d.project?.modified === false ? null : `modified=${d.project?.modified}`));
 
   // 認証・接続（生のソケット）
