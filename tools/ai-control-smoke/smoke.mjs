@@ -9,6 +9,7 @@
 // 作業用のファイル（素材・保存したプロジェクト）は OS の一時フォルダに作る。
 
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1135,6 +1136,51 @@ async function work6b({ workDir, histCount }) {
   const c4 = await clipById(vClip.clip_id);
   const c5 = await clipById(colClip.clip_id);
   record('timeline_roll: 左の尻と右の頭が動く', c4?.duration_frame === f(4.5) && c5?.position_frame === f(4.5), `左の長さ=${c4?.duration_frame} 右の位置=${c5?.position_frame}`);
+
+  // slip の後に、描画される絵（frame_preview）と保存されるプロジェクトの in 点が変わること（ミックス無し・ミックスの前後のクリップ）。
+  // 他のクリップと重ならない 200 秒より後ろの新しい映像トラックに、素材（6 秒・秒ごとに絵が変わる testsrc2）の 0〜2 秒・1〜3 秒・2〜4 秒を並べる
+  {
+    const slipHash = async (sec) => {
+      const r = await call('frame_preview', { position: sec, format: 'png' });
+      return r.images?.[0]?.data ? createHash('md5').update(Buffer.from(r.images[0].data, 'base64')).digest('hex') : `なし:${r.text.slice(0, 80)}`;
+    };
+    const base = 200;
+    const v3 = (await call('track_add', { type: 'video', name: 'b-slip' })).data.track_id;
+    const place = async (at, i, o) => (await call('timeline_insert', { bin_id: av.bin_id, track_id: v3, position: at, in: i, out: o, mode: 'video' })).data.clips?.[0];
+    const sA = await place(base, 0, 2);
+    const sB = await place(base + 2, 1, 3);
+    const sC = await place(base + 4, 2, 4);
+    await expectOk('timeline_slip 用: ミックス（B の尻と C の頭）', 'transition_add', { kind: 'mix', clip_id: sB?.clip_id, side: 'end', duration: 0.5 }, null);
+    // ミックスを張ると C の位置が前へ詰まるので、今の位置を読み直す
+    const sC2 = await clipById(sC?.clip_id);
+    const probes = [
+      { label: 'ミックス無しの A', clip: sA, at: base + 1 },
+      { label: 'ミックスの前側 B（ミックス区間の外）', clip: sB, at: base + 2 + 0.5 },
+      { label: 'ミックスの後ろ側 C（ミックス区間の外）', clip: sC, at: (sC2?.position_frame ?? 0) / fps + 1.5 },
+    ];
+    const hashBefore = [];
+    for (const p of probes) hashBefore.push(await slipHash(p.at));
+    for (const p of probes) await expectOk(`timeline_slip (${p.label}を 1 秒先へ)`, 'timeline_slip', { clip_id: p.clip?.clip_id, offset: 1 }, null);
+    for (let i = 0; i < probes.length; i++) {
+      const h = await slipHash(probes[i].at);
+      record(`timeline_slip の後に描画される絵が変わる (${probes[i].label})`, h !== hashBefore[i] && !h.startsWith('なし'), `前=${hashBefore[i].slice(0, 8)} 後=${h.slice(0, 8)}`);
+    }
+    // 保存したプロジェクトの entry の in 点にも反映される（slip 後の各クリップの source_in と同じ時刻が entry の in に入る）
+    const slipSave = join(workDir, 'smoke-slip.kdenlive');
+    await expectOk('project_save (slip 後)', 'project_save', { path: slipSave, overwrite: true }, null);
+    const saved = existsSync(slipSave) ? readFileSync(slipSave, 'utf8') : '';
+    const entryIns = [...saved.matchAll(/<entry[^>]*?[ ]in="([^"]+)"/g)].map((m) => m[1]);
+    const clock = (frames) => {
+      const ms = Math.round((frames / fps) * 1000);
+      const pad = (n, w) => String(n).padStart(w, '0');
+      return `${pad(Math.floor(ms / 3600000), 2)}:${pad(Math.floor(ms / 60000) % 60, 2)}:${pad(Math.floor(ms / 1000) % 60, 2)}.${pad(ms % 1000, 3)}`;
+    };
+    const wants = [];
+    for (const p of probes) wants.push(clock((await clipById(p.clip?.clip_id))?.source_in_frame ?? -1));
+    for (const want of wants) {
+      record(`timeline_slip の後に保存したプロジェクトの entry の in が ${want}`, entryIns.includes(want), `entry の in の一覧=${entryIns.join(',')}`);
+    }
+  }
 
   // タイムリマップ（v2 の映像だけのクリップ）
   const rIns = await expectOk('timeline_insert (リマップ用の映像を v2 の 0 秒に)', 'timeline_insert', { bin_id: av.bin_id, track_id: v2, position: 0, mode: 'video' }, null);

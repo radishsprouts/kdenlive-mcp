@@ -663,6 +663,24 @@ int TrackModel::getBlankSizeNearComposition(int compoId, bool after)
     return length;
 }
 
+bool TrackModel::refreshClipInOut(int clipId)
+{
+    QWriteLocker locker(&m_lock);
+    if (m_allClips.count(clipId) == 0) {
+        return false;
+    }
+    auto clip = m_allClips[clipId];
+    const auto loc = getClipIndexAt(clip->getPosition(), clip->getSubPlaylistIndex());
+    if (loc.second < 0 || loc.second >= m_playlists[loc.first].count()) {
+        return false;
+    }
+    // resize_clip は cut の in/out を書き、プレイリストの entry の frame_in/frame_out を更新する（長さが同じなので位置はずれない）
+    m_playlists[loc.first].lock();
+    const int err = m_playlists[loc.first].resize_clip(loc.second, clip->getIn(), clip->getOut());
+    m_playlists[loc.first].unlock();
+    return err == 0;
+}
+
 Fun TrackModel::requestClipResize_lambda(int clipId, int in, int out, bool right, bool hasMix, bool finalMove)
 {
     QWriteLocker locker(&m_lock);

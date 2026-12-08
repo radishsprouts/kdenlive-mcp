@@ -385,6 +385,8 @@ bool ClipModel::requestSlip(int offset, Fun &undo, Fun &redo, bool logUndo)
         setInOut(inPoint, outPoint);
         if (m_currentTrackId > -1) {
             if (auto ptr = m_parent.lock()) {
+                // プレイリストの entry にも新しい in/out を反映する（しないと描画・書き出し・保存は元の素材の位置のまま）
+                ptr->getTrackById(m_currentTrackId)->refreshClipInOut(m_id);
                 QModelIndex ix = ptr->makeClipIndexFromID(m_id);
                 ptr->notifyChange(ix, ix, roles);
                 pCore->refreshProjectMonitorOnce();
@@ -411,6 +413,7 @@ bool ClipModel::requestSlip(int offset, Fun &undo, Fun &redo, bool logUndo)
             setInOut(old_in, old_out);
             if (m_currentTrackId > -1) {
                 if (auto ptr = m_parent.lock()) {
+                    ptr->getTrackById(m_currentTrackId)->refreshClipInOut(m_id);
                     QModelIndex ix = ptr->makeClipIndexFromID(m_id);
                     ptr->notifyChange(ix, ix, roles);
                     pCore->refreshProjectMonitorOnce();

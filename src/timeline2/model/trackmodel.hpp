@@ -184,6 +184,12 @@ protected:
     */
     Fun requestClipResize_lambda(int clipId, int in, int out, bool right, bool hasMix = false, bool finalMove = false);
 
+    /** @brief Pushes the clip's current in/out (already set on its producer, e.g. by a slip) into the MLT playlist entry.
+       The playlist keeps its own cached frame_in/frame_out per entry; without this refresh the render and the saved project keep the old source range.
+       The clip's position and length are not changed.
+       @param clipId is the id of the clip, which must be on this track */
+    bool refreshClipInOut(int clipId);
+
     /** @brief Performs an insertion of the given clip.
        Returns true if the operation succeeded, and otherwise, the track is not modified.
        This method is protected because it shouldn't be called directly. Call the function in the timeline instead.
