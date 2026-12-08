@@ -4,6 +4,8 @@
 
 #include "toolcore.h"
 
+#include "ttscommon.h"
+
 #include "core.h"
 
 #include <QDateTime>
@@ -136,6 +138,8 @@ void registerAllTools(ToolRegistry &registry)
     registerExtraSubtitleTools(registry);
     registerExtraMediaTools(registry);
     registerExtraMiscTools(registry);
+    registerTtsTools(registry);
+    registerPortraitTools(registry);
 }
 
 QString aiTempDir()

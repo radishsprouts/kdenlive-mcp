@@ -12,6 +12,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { checkEngineStopped, workTts } from './smoke_tts.mjs';
 
 const argv = process.argv.slice(2);
 const option = (name, fallback) => {
@@ -262,6 +263,8 @@ async function main() {
     'mix_set', 'mix_remove', 'transition_list', 'transition_set', 'effect_catalog', 'effect_keyframes', 'effect_move', 'effect_enable', 'effect_copy',
     'effect_save_custom', 'effect_track_motion', 'title_edit', 'subtitle_export', 'subtitle_layer', 'subtitle_move', 'subtitle_split',
     'marker_list', 'marker_add', 'marker_edit', 'marker_remove', 'marker_import', 'marker_export', 'monitor_zone', 'frame_export', 'render_preset_save',
+    // 読み上げと立ち絵
+    'tts_speakers', 'tts_synthesize', 'tts_script', 'tts_wait', 'portrait_register',
   ];
   {
     const r = await rpc('tools/list', {}, { token });
@@ -985,6 +988,7 @@ async function main() {
   await expectError('audio_duck (検査で失敗したら履歴は増えない)', 'audio_duck', { clip_id: bgmClipId, speech: [{ start: 1, end: 2 }], duck_db: 6 }, 'BAD_ARGUMENT');
   record('audio_duck が失敗しても履歴は増えない', (await histCount()) === histEnd, `前=${histEnd} 後=${await histCount()}`);
   await work6b({ workDir, histCount });
+  await workTts({ call, expectOk, expectError, record, workDir, ffmpeg, keep, ttsMode: '' });
   await expectOk('project_save (追加のツールのプロジェクトを保存)', 'project_save', { path: join(saveDir, 'smoke-w6.kdenlive') }, null);
 
   if (!keep) {
@@ -997,9 +1001,17 @@ async function main() {
       alive = false;
     }
     record('終了後は接続できない', !alive, alive ? 'まだ応答する' : '');
+    await checkEngineStopped({ record });
   }
 
-  if (!keep) rmSync(workDir, { recursive: true, force: true });
+  if (!keep) {
+    // 終了直後の Kdenlive が作業フォルダを掴んでいて消せないことがある（EPERM）。消せなくても試験の結果は変えない
+    try {
+      rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 1000 });
+    } catch (e) {
+      console.log(`作業フォルダを消せませんでした（${workDir}）: ${e.code}`);
+    }
+  }
   const failed = results.filter((r) => !r.pass);
   console.log(`\n${results.length - failed.length}/${results.length} 件が合格`);
   if (failed.length) {

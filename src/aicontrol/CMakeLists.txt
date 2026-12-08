@@ -31,4 +31,7 @@ set(kdenlive_SRCS
   aicontrol/tools_timeline.cpp
   aicontrol/tools_title.cpp
   aicontrol/tools_transition.cpp
+  aicontrol/voicevoxclient.cpp
+  aicontrol/tools_tts.cpp
+  aicontrol/tools_portrait.cpp
   PARENT_SCOPE)
