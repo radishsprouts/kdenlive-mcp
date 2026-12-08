@@ -329,6 +329,25 @@ void toolContactSheet(const QJsonObject &args, ToolReply reply)
     columns = std::min(columns, count);
     const int rows = (count + columns - 1) / columns;
     const bool labels = argBool(args, QStringLiteral("labels"), true);
+    // 保存先（省略は一時フォルダ）。frame_export の output / overwrite と同じ決まり
+    const QString output = argString(args, QStringLiteral("output"));
+    const bool toFile = !output.trimmed().isEmpty();
+    if (toFile) {
+        if (QFileInfo(output).isRelative()) {
+            reply(ToolResult::fail(Code::BadArgument, QStringLiteral("output は絶対パスで指定してください")));
+            return;
+        }
+        const QString suffix = QFileInfo(output).suffix().toLower();
+        if (suffix != QLatin1String("png") && suffix != QLatin1String("jpg") && suffix != QLatin1String("jpeg")) {
+            reply(ToolResult::fail(Code::BadArgument, QStringLiteral("output の拡張子は .png か .jpg にしてください")));
+            return;
+        }
+        if (QFileInfo::exists(output) && !argBool(args, QStringLiteral("overwrite"), false)) {
+            reply(
+                ToolResult::fail(Code::BadArgument, QStringLiteral("書き出し先が既にあります: %1。上書きするなら overwrite: true にしてください").arg(output)));
+            return;
+        }
+    }
 
     QList<int> frames;
     for (int i = 0; i < count; ++i) {
@@ -343,7 +362,7 @@ void toolContactSheet(const QJsonObject &args, ToolReply reply)
 
     startFrameJob(
         frames,
-        [fmt, columns, rows, labels, reply](FrameJob &job) {
+        [fmt, columns, rows, labels, output, toFile, reply](FrameJob &job) {
             const QSize frameSize = job.images.first().size();
             const double aspect = double(frameSize.width()) / std::max(1, frameSize.height());
             // 全体の長辺が 960 を超えないよう、セルの大きさを決める
@@ -394,9 +413,23 @@ void toolContactSheet(const QJsonObject &args, ToolReply reply)
             data.insert(QStringLiteral("width"), sheet.width());
             data.insert(QStringLiteral("height"), sheet.height());
             data.insert(QStringLiteral("cells"), list);
-            data.insert(QStringLiteral("path"), saveTemp(sheet, QStringLiteral("sheet"), 0, fmt.format, fmt.quality));
+            ImageFormat shown = fmt;
+            if (toFile) {
+                // 拡張子が保存の形式を決める。返す画像も同じ形式にそろえる
+                const bool jpeg = QFileInfo(output).suffix().compare(QLatin1String("png"), Qt::CaseInsensitive) != 0;
+                shown.format = jpeg ? QStringLiteral("jpeg") : QStringLiteral("png");
+                QDir().mkpath(QFileInfo(output).absolutePath());
+                if (!sheet.save(output, jpeg ? "JPEG" : "PNG", jpeg ? fmt.quality : -1)) {
+                    reply(ToolResult::fail(Code::Failed, QStringLiteral("画像を書けませんでした: %1").arg(output)));
+                    return;
+                }
+                data.insert(QStringLiteral("path"), output);
+                data.insert(QStringLiteral("size_bytes"), double(QFileInfo(output).size()));
+            } else {
+                data.insert(QStringLiteral("path"), saveTemp(sheet, QStringLiteral("sheet"), 0, fmt.format, fmt.quality));
+            }
             result.data = data;
-            result.extraContent.append(imageContent(sheet, fmt.format, fmt.quality));
+            result.extraContent.append(imageContent(sheet, shown.format, shown.quality));
             result.summary = QStringLiteral("コンタクトシート（%1 枚・%2 列 × %3 行・%4×%5）を描きました。左上から右へ、上から下の順です")
                                  .arg(list.size())
                                  .arg(columns)
@@ -859,12 +892,14 @@ void registerFrameTools(ToolRegistry &registry)
         d.description =
             QStringLiteral("区間を等間隔に区切ってフレームを描き、縮小して 1 枚の一覧にして返す（左上から右へ、上から下の順。各コマに時刻を入れる）。"
                            "全体の長辺は 960px まで。編集全体の流れを 1 枚で見渡すのに使う。区間を省略するとプロジェクト全体");
-        d.inputSchema =
-            object(withFormat({{QStringLiteral("start"), num(QStringLiteral("区間の始まり（秒）。start_frame も可。省略は 0"))},
-                               {QStringLiteral("end"), num(QStringLiteral("区間の終わり（秒。含まない）。end_frame も可。省略はプロジェクトの終わり"))},
-                               {QStringLiteral("count"), integer(QStringLiteral("コマの数 1〜48。省略は 12"))},
-                               {QStringLiteral("columns"), integer(QStringLiteral("列の数 1〜12。省略は 4"))},
-                               {QStringLiteral("labels"), boolean(QStringLiteral("各コマに時刻を入れる。省略は true"))}}));
+        d.inputSchema = object(
+            withFormat({{QStringLiteral("start"), num(QStringLiteral("区間の始まり（秒）。start_frame も可。省略は 0"))},
+                        {QStringLiteral("end"), num(QStringLiteral("区間の終わり（秒。含まない）。end_frame も可。省略はプロジェクトの終わり"))},
+                        {QStringLiteral("count"), integer(QStringLiteral("コマの数 1〜48。省略は 12"))},
+                        {QStringLiteral("columns"), integer(QStringLiteral("列の数 1〜12。省略は 4"))},
+                        {QStringLiteral("labels"), boolean(QStringLiteral("各コマに時刻を入れる。省略は true"))},
+                        {QStringLiteral("output"), str(QStringLiteral("保存先のフルパス（拡張子は png か jpg。フォルダが無ければ作る）。省略は一時フォルダ"))},
+                        {QStringLiteral("overwrite"), boolean(QStringLiteral("output が既にあれば上書きする。省略は false（上書きせず断る）"))}}));
         d.readOnly = true;
         d.sideEffects = true;
         d.blockedByDialog = true;

@@ -1329,6 +1329,19 @@ async function work6b({ workDir, histCount }) {
   await expectOk('frame_export (png)', 'frame_export', { output: fe, position: 61 }, (d) => (existsSync(fe) ? null : JSON.stringify(d).slice(0, 200)));
   await expectError('frame_export (既にあるファイルは拒否)', 'frame_export', { output: fe, position: 61 });
   await expectError('frame_export (拡張子が違うと拒否)', 'frame_export', { output: out('frame.bmp'), position: 1 }, 'BAD_ARGUMENT');
+  // contact_sheet の output / overwrite
+  const sheetOut = out('sheet-sub/overview.png');
+  await expectOk('contact_sheet (output へ保存・フォルダも作る)', 'contact_sheet', { start: 0, end: 12, count: 6, columns: 3, output: sheetOut }, (d, r) => {
+    if (d.path !== sheetOut) return `path が output と違う: ${d.path}`;
+    if (!existsSync(sheetOut)) return '保存先にファイルが無い';
+    if (readFileSync(sheetOut).subarray(1, 4).toString('ascii') !== 'PNG') return '保存したファイルが PNG でない';
+    if (r.images.length !== 1) return '画像が返っていない';
+    return null;
+  });
+  await expectError('contact_sheet (既にある output は overwrite なしで拒否)', 'contact_sheet', { count: 2, output: sheetOut }, 'BAD_ARGUMENT');
+  await expectOk('contact_sheet (overwrite: true で上書き)', 'contact_sheet', { count: 2, columns: 2, output: sheetOut, overwrite: true }, (d) =>
+    d.path === sheetOut && existsSync(sheetOut) ? null : JSON.stringify(d).slice(0, 200));
+  await expectError('contact_sheet (output の拡張子が違うと拒否)', 'contact_sheet', { output: out('sheet.bmp') }, 'BAD_ARGUMENT');
 
   // ---- 書き出し ----
   const presetName = 'smoke-b-preset';
