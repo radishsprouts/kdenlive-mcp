@@ -11,6 +11,7 @@ set(kdenlive_SRCS
   aicontrol/toolcore.cpp
   aicontrol/toolrunner.cpp
   aicontrol/titlexml.cpp
+  aicontrol/tools_analysis.cpp
   aicontrol/tools_bin.cpp
   aicontrol/tools_effects.cpp
   aicontrol/tools_frame.cpp

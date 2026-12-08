@@ -95,6 +95,17 @@ void registerSubtitleTools(ToolRegistry &registry);
 void registerFrameTools(ToolRegistry &registry);
 void registerRenderTools(ToolRegistry &registry);
 void registerQcTools(ToolRegistry &registry);
+void registerAnalysisTools(ToolRegistry &registry);
+
+/** ffmpeg / ffprobe の実行ファイル。設定のパス → Kdenlive の隣 → PATH の順に探す。見つからなければ空 */
+QString findMediaTool(const QString &configured, const QString &name);
+
+/**
+ * 素材の解析ジョブ（analyze_silence / analyze_speech / analyze_scenes / analyze_loudness / transcribe）を開始し、
+ * wait_seconds まで待って reply を呼ぶ。終わらなければ job_id と進み具合を返す（analysis_wait で待つ）。
+ * audio_duck が内部で analyze_speech を使うために公開している。
+ */
+void runAnalysisJob(const QString &kind, const QJsonObject &args, ToolReply reply);
 
 // ---- JSON Schema の組み立て ----
 namespace Schema {

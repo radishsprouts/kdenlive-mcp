@@ -469,6 +469,11 @@ void toolQcCheck(const QJsonObject &args, ToolReply reply)
 
 } // namespace
 
+QString findMediaTool(const QString &configured, const QString &name)
+{
+    return toolPath(configured, name);
+}
+
 void registerQcTools(ToolRegistry &registry)
 {
     using namespace Schema;

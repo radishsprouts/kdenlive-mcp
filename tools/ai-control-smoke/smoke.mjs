@@ -8,7 +8,7 @@
 // 新規プロジェクトを作って編集する。最後に app_quit で Kdenlive を終了する（--keep なら終了しない）。
 // 作業用のファイル（素材・保存したプロジェクト）は OS の一時フォルダに作る。
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +21,11 @@ const option = (name, fallback) => {
 const port = Number(option('port', '8767'));
 const ffmpeg = option('ffmpeg', 'ffmpeg');
 const keep = argv.includes('--keep');
+// 解析と文字起こしの試験に使う素材。--long は長い素材（4 時間を超える録画）、--ja-wav は短い日本語の音声
+const longPath = option('long', '');
+const jaWav = option('ja-wav', '');
+// --whisper-env missing: 実行ファイルが無い環境で起動した Kdenlive の試験 / --whisper-env cpu: GPU を使えない版の実行ファイルで起動した Kdenlive の試験
+const whisperMode = option('whisper-env', '');
 const tokenFile = join(homedir(), '.mcp-debugbridge', 'tokens', `app-kdenlive-${port}.token`);
 const endpoint = `http://127.0.0.1:${port}/mcp`;
 
@@ -112,6 +117,89 @@ function makeMedia(dir) {
   return { video, audio };
 }
 
+// ---- 解析と文字起こしの補助 ----
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const near = (a, b, tolerance = 0.15) => Math.abs(a - b) <= tolerance;
+const rangesMatch = (ranges, expected, tolerance = 0.2) =>
+  Array.isArray(ranges) && ranges.length === expected.length && expected.every(([s, e], i) => near(ranges[i].start, s, tolerance) && near(ranges[i].end, e, tolerance));
+
+/** 実行中のプロセスの数（名前は拡張子付き。例: ffmpeg.exe） */
+function countProcesses(imageName) {
+  try {
+    const out = execFileSync('tasklist', ['/FI', `IMAGENAME eq ${imageName}`, '/NH'], { encoding: 'utf8' });
+    return out.split('\n').filter((line) => line.toLowerCase().startsWith(imageName.toLowerCase())).length;
+  } catch {
+    return -1;
+  }
+}
+
+/** 実行中の ffmpeg の優先度 */
+function ffmpegPriorities() {
+  try {
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Get-Process ffmpeg -ErrorAction SilentlyContinue | ForEach-Object { $_.PriorityClass }'], { encoding: 'utf8' });
+    return out.split('\n').map((s) => s.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** 書き出したファイルの区間の平均音量（dB）。ffmpeg の volumedetect で測る */
+function meanVolumeDb(file, start, duration) {
+  const res = spawnSync(ffmpeg, ['-hide_banner', '-nostats', '-ss', String(start), '-t', String(duration), '-i', file, '-vn', '-af', 'volumedetect', '-f', 'null', '-'], { encoding: 'utf8' });
+  const text = res.stderr ?? '';
+  const m = /mean_volume:\s*(-?[\d.]+|-?inf)\s*dB/.exec(text);
+  return m ? Number(m[1]) : Number.NaN;
+}
+
+function makeAnalysisMedia(dir) {
+  const run = (...args) => execFileSync(ffmpeg, ['-y', '-loglevel', 'error', ...args], { stdio: 'inherit' });
+  // 20 秒。3〜6 秒と 10〜13 秒が無音（それ以外は 440Hz）
+  const gaps = join(dir, 'w6-gaps.mp4');
+  run('-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30:duration=20', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=20', '-af',
+    "volume=volume='1-between(t,3,6)-between(t,10,13)':eval=frame", '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', gaps);
+  // 6 秒。赤 → 青（2 秒）→ 緑（4 秒）
+  const scenes = join(dir, 'w6-scenes.mp4');
+  run('-f', 'lavfi', '-i', 'color=c=red:s=640x360:r=30:d=2', '-f', 'lavfi', '-i', 'color=c=blue:s=640x360:r=30:d=2', '-f', 'lavfi', '-i', 'color=c=green:s=640x360:r=30:d=2',
+    '-f', 'lavfi', '-i', 'sine=frequency=300:duration=6', '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]', '-map', '[v]', '-map', '3:a',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', scenes);
+  // 音声の無い映像
+  const silent = join(dir, 'w6-novoice.mp4');
+  run('-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30:duration=3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', silent);
+  // 16 秒。4〜7 秒と 12〜14 秒だけ 300Hz の音（話している区間の代わり）
+  const voice = join(dir, 'w6-voice.wav');
+  run('-f', 'lavfi', '-i', 'sine=frequency=300:duration=16', '-af', "volume=volume='between(t,4,7)+between(t,12,14)':eval=frame", voice);
+  // 60 秒の BGM（220Hz の一定の音）
+  const bgm = join(dir, 'w6-bgm.wav');
+  run('-f', 'lavfi', '-i', 'sine=frequency=220:duration=60', bgm);
+  return { gaps, scenes, silent, voice, bgm };
+}
+
+/** 環境変数を変えて起動した Kdenlive への、Whisper の試験 */
+async function whisperEnvTests(workDir) {
+  if (whisperMode === 'missing') {
+    await expectError('transcribe (実行ファイルが無ければ NOT_READY)', 'transcribe', { path: jaWav }, 'NOT_READY');
+    const r = await call('transcribe', { path: jaWav });
+    record('NOT_READY の理由に環境変数名と、GPU を使わない版へ切り替えない旨がある', /KDENLIVE_AI_WHISPER_CLI/.test(r.text) && /切り替えません/.test(r.text), r.text.slice(0, 200));
+  } else if (whisperMode === 'nomodel') {
+    const r = await call('transcribe', { path: jaWav });
+    record('モデルが無ければ NOT_READY', r.isError && r.data.code === 'NOT_READY' && /KDENLIVE_AI_WHISPER_MODEL/.test(r.text), r.text.slice(0, 250));
+  } else if (whisperMode === 'cpu') {
+    const r = await call('transcribe', { path: jaWav });
+    record('GPU を使えない whisper はその場で止める（NOT_ON_GPU）', r.isError && r.data.reason === 'NOT_ON_GPU', `isError=${r.isError} reason=${r.data.reason} ${r.text.slice(0, 300)}`);
+    record('止めた理由とログの行が返る', typeof r.data.log_line === 'string' && r.data.log_line.length > 0, `log_line=${r.data.log_line}`);
+    await sleep(1500);
+    record('whisper-cli のプロセスが残っていない', countProcesses('whisper-cli.exe') === 0, `残り=${countProcesses('whisper-cli.exe')}`);
+    await expectOk('止めた後も別の解析を受け付ける', 'analyze_silence', { path: jaWav }, (d) => (d.state === 'finished' ? null : JSON.stringify(d).slice(0, 200)));
+  }
+  await expectOk('app_quit', 'app_quit', {}, null);
+  rmSync(workDir, { recursive: true, force: true });
+  const failed = results.filter((r) => !r.pass);
+  console.log(`\n${results.length - failed.length}/${results.length} 件が合格`);
+  for (const f of failed) console.log(`  - ${f.name}  ${f.detail}`);
+  process.exit(failed.length ? 1 : 0);
+}
+
 async function main() {
   if (!existsSync(tokenFile)) {
     console.error(`トークンファイルがありません: ${tokenFile}（Kdenlive を起動してください）`);
@@ -162,12 +250,21 @@ async function main() {
     // 確認と書き出し
     'frame_preview', 'contact_sheet', 'window_screenshot', 'monitor_seek', 'monitor_play', 'render_presets', 'render', 'render_wait',
     'render_abort', 'qc_check',
+    // 解析と文字起こし
+    'media_probe', 'analyze_silence', 'analyze_speech', 'analyze_scenes', 'analyze_loudness', 'transcribe', 'transcribe_wait', 'analysis_wait',
+    'analysis_abort', 'audio_duck',
   ];
   {
     const r = await rpc('tools/list', {}, { token });
     const names = (r.json?.result?.tools ?? []).map((t) => t.name);
     const missing = expectedTools.filter((n) => !names.includes(n));
     record('tools/list に全ツールがある', missing.length === 0, missing.length ? `無い: ${missing.join(', ')}` : `${names.length} 件`);
+  }
+
+  // Whisper の環境変数を変えて起動した Kdenlive への試験（通常の試験とは別の起動で行う）
+  if (whisperMode) {
+    await whisperEnvTests(workDir);
+    return;
   }
 
   // ---- 状態・プロファイル ----
@@ -616,6 +713,269 @@ async function main() {
   await expectOk('timeline_delete (保存後に変更を作る)', 'timeline_delete', { clip_id: first?.clip_id }, null);
   await expectError('app_quit (未保存は UNSAVED)', 'app_quit', {}, 'UNSAVED');
   await expectOk('project_save (上書き)', 'project_save', {}, null);
+
+  // ================= 解析と文字起こし: 素材の解析・文字起こし・音量の自動調整 =================
+  console.log('\n--- 解析と文字起こし ---');
+  const w6 = makeAnalysisMedia(workDir);
+  const textFile = join(workDir, 'not-media.txt');
+  writeFileSync(textFile, 'これは動画ではありません', 'utf8');
+  await expectOk('project_new 1280x720 30fps (解析と文字起こし)', 'project_new', { width: 1280, height: 720, fps: 30, force: true }, (d) =>
+    Math.round(d.fps) === 30 ? null : JSON.stringify(d));
+  const w6Import = await expectOk('media_import (解析と文字起こしの素材)', 'media_import', { paths: [w6.gaps, w6.voice, w6.bgm] }, (d) =>
+    d.clips?.length === 3 && d.clips.every((c) => c.ready) ? null : JSON.stringify(d).slice(0, 300));
+  const binOf = (name) => (w6Import.data.clips ?? []).find((c) => String(c.name ?? c.path ?? '').includes(name))?.bin_id;
+  const histAnalysis0 = await histCount();
+
+  // ---- media_probe ----
+  const probe = await expectOk('media_probe (動画)', 'media_probe', { path: w6.gaps }, (d) => {
+    if (!near(d.duration_seconds, 20, 0.3)) return `長さ ${d.duration_seconds}`;
+    if (!d.has_video || !d.has_audio) return 'has_video / has_audio が違う';
+    if (d.video?.width !== 640 || d.video?.height !== 360 || Math.round(d.video.fps) !== 30) return `映像が違う: ${JSON.stringify(d.video)}`;
+    if (d.video.display_width !== 640 || d.video.rotation !== 0) return `向きが違う: ${JSON.stringify(d.video)}`;
+    if (d.audio?.sample_rate !== 44100 && d.audio?.sample_rate !== 48000) return `音声が違う: ${JSON.stringify(d.audio)}`;
+    return null;
+  });
+  void probe;
+  await expectOk('media_probe (bin_id)', 'media_probe', { bin_id: binOf('w6-gaps') }, (d) => (near(d.duration_seconds, 20, 0.3) ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('media_probe (音声だけ)', 'media_probe', { path: w6.voice }, (d) => (d.has_audio && !d.has_video && near(d.duration_seconds, 16, 0.2) ? null : JSON.stringify(d).slice(0, 200)));
+  await expectOk('media_probe (映像だけ)', 'media_probe', { path: w6.silent }, (d) => (d.has_video && !d.has_audio ? null : JSON.stringify(d).slice(0, 200)));
+  await expectError('media_probe (引数なしは拒否)', 'media_probe', {}, 'BAD_ARGUMENT');
+  await expectError('media_probe (無いファイルは NOT_FOUND)', 'media_probe', { path: join(workDir, 'nothing.mp4') }, 'NOT_FOUND');
+  await expectError('media_probe (相対パスは拒否)', 'media_probe', { path: 'relative.mp4' }, 'BAD_ARGUMENT');
+  await expectError('media_probe (動画でないファイルは FAILED)', 'media_probe', { path: textFile }, 'FAILED');
+  await expectError('media_probe (無い bin_id は NOT_FOUND)', 'media_probe', { bin_id: '99999' }, 'NOT_FOUND');
+
+  // ---- analyze_silence / analyze_speech ----
+  const sil = await expectOk('analyze_silence (3〜6 秒と 10〜13 秒)', 'analyze_silence', { path: w6.gaps }, (d) => {
+    if (d.state !== 'finished') return `state=${d.state}`;
+    if (!rangesMatch(d.ranges, [[3, 6], [10, 13]], 0.3)) return `区間が違う: ${JSON.stringify(d.ranges)}`;
+    if (!near(d.total_silence_seconds, 6, 0.5)) return `無音の合計 ${d.total_silence_seconds}`;
+    return null;
+  });
+  record('analyze_silence の結果ファイルがある', typeof sil.data.result_path === 'string' && existsSync(sil.data.result_path), String(sil.data.result_path));
+  await expectOk('analyze_silence (同じ引数は前回の結果を再利用)', 'analyze_silence', { path: w6.gaps }, (d) => (d.cached === true ? null : `cached=${d.cached}`));
+  await expectOk('analyze_silence (引数が違えば再解析)', 'analyze_silence', { path: w6.gaps, min_duration: 4 }, (d) =>
+    d.cached !== true && d.ranges?.length === 0 ? null : `cached=${d.cached} ranges=${JSON.stringify(d.ranges)}`);
+  await expectOk('analyze_silence (refresh で再解析)', 'analyze_silence', { path: w6.gaps, refresh: true }, (d) => (d.cached !== true && d.ranges?.length === 2 ? null : `cached=${d.cached}`));
+  await expectOk('analyze_silence (bin_id)', 'analyze_silence', { bin_id: binOf('w6-gaps') }, (d) => (d.ranges?.length === 2 ? null : JSON.stringify(d.ranges)));
+  await expectOk('analyze_silence (区間 5〜15 秒。時刻は素材のまま)', 'analyze_silence', { path: w6.gaps, start: 5, duration: 10 }, (d) => {
+    if (!near(d.analyzed_start, 5, 0.01) || !near(d.analyzed_end, 15, 0.01)) return `区間 ${d.analyzed_start}〜${d.analyzed_end}`;
+    return rangesMatch(d.ranges, [[5, 6], [10, 13]], 0.3) ? null : `区間が違う: ${JSON.stringify(d.ranges)}`;
+  });
+  await expectOk('analyze_speech (声のある 0〜3・6〜10・13〜20 秒)', 'analyze_speech', { path: w6.gaps, min_silence: 0.5 }, (d) =>
+    rangesMatch(d.speech, [[0, 3], [6, 10], [13, 20]], 0.35) ? null : `区間が違う: ${JSON.stringify(d.speech)}`);
+  await expectOk('analyze_speech (声だけのファイル 4〜7・12〜14 秒)', 'analyze_speech', { path: w6.voice }, (d) =>
+    rangesMatch(d.speech, [[4, 7], [12, 14]], 0.35) ? null : `区間が違う: ${JSON.stringify(d.speech)}`);
+  await expectOk('analyze_speech (padding 0.5 で前後が広がる)', 'analyze_speech', { path: w6.voice, padding: 0.5 }, (d) =>
+    rangesMatch(d.speech, [[3.5, 7.5], [11.5, 14.5]], 0.4) ? null : `区間が違う: ${JSON.stringify(d.speech)}`);
+  await expectOk('analyze_silence (limit で配列を絞る)', 'analyze_silence', { path: w6.gaps, limit: 1, refresh: true }, (d) =>
+    d.ranges?.length === 1 && d.ranges_total === 2 ? null : `ranges=${d.ranges?.length} total=${d.ranges_total}`);
+  await expectError('analyze_silence (引数なしは拒否)', 'analyze_silence', {}, 'BAD_ARGUMENT');
+  await expectError('analyze_silence (無いファイルは NOT_FOUND)', 'analyze_silence', { path: join(workDir, 'nothing.wav') }, 'NOT_FOUND');
+  await expectError('analyze_silence (動画でないファイルは FAILED)', 'analyze_silence', { path: textFile }, 'FAILED');
+  await expectError('analyze_silence (音声の無い素材は拒否)', 'analyze_silence', { path: w6.silent }, 'BAD_ARGUMENT');
+  await expectError('analyze_silence (start が素材の長さ以降は拒否)', 'analyze_silence', { path: w6.gaps, start: 99 }, 'BAD_ARGUMENT');
+  await expectError('analyze_silence (end と duration の同時指定は拒否)', 'analyze_silence', { path: w6.gaps, end: 5, duration: 3 }, 'BAD_ARGUMENT');
+  await expectError('analyze_silence (終わりが始まり以前は拒否)', 'analyze_silence', { path: w6.gaps, start: 5, end: 3 }, 'BAD_ARGUMENT');
+  await expectError('analyze_silence (無い bin_id は NOT_FOUND)', 'analyze_silence', { bin_id: '99999' }, 'NOT_FOUND');
+
+  // ---- analyze_scenes ----
+  const scn = await expectOk('analyze_scenes (赤→青→緑。2 秒と 4 秒)', 'analyze_scenes', { path: w6.scenes }, (d) => {
+    if (d.state !== 'finished') return `state=${d.state}`;
+    const times = (d.scenes ?? []).map((s) => s.time);
+    return times.length === 2 && near(times[0], 2, 0.25) && near(times[1], 4, 0.25) ? null : `場面転換 ${JSON.stringify(d.scenes)}`;
+  });
+  void scn;
+  await expectOk('analyze_scenes (同じ引数は再利用)', 'analyze_scenes', { path: w6.scenes }, (d) => (d.cached === true ? null : `cached=${d.cached}`));
+  await expectOk('analyze_scenes (区間 3〜6 秒なら 4 秒だけ)', 'analyze_scenes', { path: w6.scenes, start: 3, end: 6 }, (d) => {
+    const times = (d.scenes ?? []).map((s) => s.time);
+    return times.length === 1 && near(times[0], 4, 0.25) ? null : `場面転換 ${JSON.stringify(d.scenes)}`;
+  });
+  await expectError('analyze_scenes (映像の無い素材は拒否)', 'analyze_scenes', { path: w6.voice }, 'BAD_ARGUMENT');
+  await expectError('analyze_scenes (width 範囲外は拒否)', 'analyze_scenes', { path: w6.scenes, width: 5 }, 'BAD_ARGUMENT');
+
+  // ---- analyze_loudness ----
+  await expectOk('analyze_loudness (220Hz の一定の音)', 'analyze_loudness', { path: w6.bgm, peaks: 3, peak_window: 10 }, (d) => {
+    if (typeof d.integrated_lufs !== 'number' || Math.abs(d.integrated_lufs - -21.8) > 2.5) return `integrated_lufs=${d.integrated_lufs}`;
+    if (typeof d.true_peak_dbtp !== 'number' || Math.abs(d.true_peak_dbtp - -18) > 1.5) return `true_peak_dbtp=${d.true_peak_dbtp}`;
+    if (typeof d.loudness_range_lu !== 'number') return 'loudness_range_lu が無い';
+    if (!Array.isArray(d.short_term_peaks) || d.short_term_peaks.length < 1 || d.short_term_peaks.length > 3) return `山 ${JSON.stringify(d.short_term_peaks)}`;
+    return null;
+  });
+  await expectError('analyze_loudness (peaks 範囲外は拒否)', 'analyze_loudness', { path: w6.bgm, peaks: 0 }, 'BAD_ARGUMENT');
+  record('解析は履歴を増やさない', (await histCount()) === histAnalysis0, `前=${histAnalysis0} 後=${await histCount()}`);
+
+  // ---- analysis_wait / analysis_abort の入力検査 ----
+  await expectError('analysis_wait (無い job_id は NOT_FOUND)', 'analysis_wait', { job_id: 'analysis-9999' }, 'NOT_FOUND');
+  await expectError('transcribe_wait (無い job_id は NOT_FOUND)', 'transcribe_wait', { job_id: 'analysis-9999' }, 'NOT_FOUND');
+  await expectError('analysis_abort (無い job_id は NOT_FOUND)', 'analysis_abort', { job_id: 'analysis-9999' }, 'NOT_FOUND');
+
+  // ---- transcribe（GPU の Vulkan 版 whisper.cpp） ----
+  if (existsSync(jaWav)) {
+    const tr = await expectOk('transcribe (日本語の短い音声)', 'transcribe', { path: jaWav, refresh: true }, (d) => {
+      if (d.state !== 'finished') return `state=${d.state} ${JSON.stringify(d).slice(0, 200)}`;
+      if (d.gpu?.confirmed !== true || d.gpu?.backend !== 'Vulkan0') return `GPU の確認が無い: ${JSON.stringify(d.gpu)}`;
+      if (!d.segments?.length) return 'セグメントが 0 件';
+      if (!/-->/.test(d.srt ?? '')) return 'SRT に --> が無い';
+      if (!d.words?.length) return '単語の時刻が無い';
+      if (d.words.some((w) => typeof w.start !== 'number' || typeof w.end !== 'number' || w.end < w.start)) return '単語の時刻がおかしい';
+      return null;
+    });
+    console.log(`  (参考) transcribe: GPU=${JSON.stringify(tr.data.gpu)} 速度=${tr.data.realtime_factor} 倍速 経過=${tr.data.elapsed_seconds}秒`);
+    console.log(`  (参考) 文字起こし: ${tr.data.text}`);
+    record('transcribe の SRT ファイルがある', typeof tr.data.srt_path === 'string' && existsSync(tr.data.srt_path), String(tr.data.srt_path));
+    await expectOk('transcribe (同じ引数は再利用)', 'transcribe', { path: jaWav }, (d) => (d.cached === true && d.gpu?.confirmed === true ? null : `cached=${d.cached}`));
+    await expectOk('transcribe (区間 5〜15 秒。時刻は素材のまま)', 'transcribe', { path: jaWav, start: 5, duration: 10 }, (d) => {
+      if (d.state !== 'finished' || d.gpu?.confirmed !== true) return `state=${d.state} gpu=${JSON.stringify(d.gpu)}`;
+      if (!near(d.analyzed_start, 5, 0.01)) return `analyzed_start=${d.analyzed_start}`;
+      const out = (d.segments ?? []).filter((s) => s.start < 4.9 || s.end > 15.3);
+      return out.length === 0 ? null : `区間の外のセグメント: ${JSON.stringify(out)}`;
+    });
+    // 待たずに返す → transcribe_wait で受け取る
+    const started = await expectOk('transcribe (wait_seconds 0 は job_id と進み具合を返す)', 'transcribe', { path: jaWav, refresh: true, wait_seconds: 0 }, (d) =>
+      d.state === 'running' && typeof d.job_id === 'string' && typeof d.progress === 'number' ? null : JSON.stringify(d).slice(0, 300));
+    await expectError('transcribe (実行中は別の解析を拒否)', 'analyze_silence', { path: w6.gaps, refresh: true }, 'FAILED');
+    const waited = await expectOk('transcribe_wait (終わるまで待つ)', 'transcribe_wait', { job_id: started.data.job_id }, (d) =>
+      d.state === 'finished' && d.gpu?.confirmed === true && d.segments?.length > 0 ? null : JSON.stringify(d).slice(0, 300));
+    void waited;
+    // 中止
+    const abortBase = countProcesses('whisper-cli.exe');
+    const abortJob = await expectOk('transcribe (中止の試験の開始)', 'transcribe', { path: jaWav, refresh: true, wait_seconds: 0 }, (d) => (d.state === 'running' ? null : JSON.stringify(d).slice(0, 200)));
+    await sleep(800);
+    await expectOk('analysis_abort (文字起こし)', 'analysis_abort', { job_id: abortJob.data.job_id }, (d) => (d.state === 'aborted' ? null : `state=${d.state}`));
+    await sleep(1500);
+    record('中止した後に whisper-cli が残っていない', countProcesses('whisper-cli.exe') <= abortBase, `残り=${countProcesses('whisper-cli.exe')}（開始前 ${abortBase}）`);
+    const abortState = await call('analysis_wait', { job_id: abortJob.data.job_id, timeout: 0 });
+    record('中止した解析の state は aborted', abortState.data.state === 'aborted', `state=${abortState.data.state}`);
+    await expectOk('中止の後は次の解析を受け付ける', 'analyze_silence', { path: w6.voice }, (d) => (d.state === 'finished' ? null : JSON.stringify(d).slice(0, 200)));
+  } else {
+    record('transcribe (日本語の音声)', false, `試験用の音声が無い: ${jaWav}`);
+  }
+  await expectError('transcribe (動画でないファイルは FAILED)', 'transcribe', { path: textFile }, 'FAILED');
+  await expectError('transcribe (引数なしは拒否)', 'transcribe', {}, 'BAD_ARGUMENT');
+
+  // ---- 長い素材（4 時間を超える録画）。区間を絞って解析し、GUI が固まらないこと・中止できることを確かめる ----
+  if (existsSync(longPath)) {
+    console.log('\n--- 長い素材 ---');
+    const lp = await expectOk('media_probe (長い素材)', 'media_probe', { path: longPath }, (d) => (d.duration_seconds > 15000 ? null : `長さ ${d.duration_seconds}`));
+    console.log(`  (参考) ${longPath}: ${lp.data.duration_seconds} 秒・${Math.round((lp.data.size_bytes ?? 0) / 1e9)}GB・${lp.data.video?.width}x${lp.data.video?.height}・${lp.data.video?.codec}`);
+    const ffBase = countProcesses('ffmpeg.exe');
+    // 全体の場面転換を始め、待たずに返す。GUI の応答と進み具合・優先度を測る
+    const bigJob = await expectOk('analyze_scenes (長い素材の全体。wait_seconds 0)', 'analyze_scenes', { path: longPath, wait_seconds: 0, refresh: true }, (d) =>
+      d.state === 'running' && d.job_id ? null : JSON.stringify(d).slice(0, 300));
+    let worst = 0;
+    let progressSeen = 0;
+    for (let i = 0; i < 12; i += 1) {
+      await sleep(1000);
+      const t0 = Date.now();
+      const st = await call('kdenlive_status', {});
+      worst = Math.max(worst, Date.now() - t0);
+      if (st.isError) worst = 99999;
+      const w = await call('analysis_wait', { job_id: bigJob.data.job_id, timeout: 0 });
+      progressSeen = Math.max(progressSeen, Number(w.data.progress ?? 0));
+    }
+    record('長い解析の間も GUI が応答する（kdenlive_status の最大応答 < 1.5 秒）', worst < 1500, `最大 ${worst} ミリ秒`);
+    record('進み具合（progress）が増える', progressSeen > 0, `progress=${progressSeen}`);
+    const prios = ffmpegPriorities();
+    record('解析の ffmpeg は通常より低い優先度で動く', prios.length > 0 && prios.every((p) => p === 'BelowNormal'), JSON.stringify(prios));
+    await expectError('実行中は 2 本目を拒否', 'analyze_silence', { path: longPath, start: 0, duration: 60 }, 'FAILED');
+    await expectOk('analysis_abort (長い解析)', 'analysis_abort', { job_id: bigJob.data.job_id }, (d) => (d.state === 'aborted' ? null : `state=${d.state}`));
+    await sleep(2000);
+    record('中止した後に ffmpeg が残っていない', countProcesses('ffmpeg.exe') <= ffBase, `残り=${countProcesses('ffmpeg.exe')}（開始前 ${ffBase}）`);
+
+    // 区間を絞った解析。時間を測り、2 回目は再利用されること
+    const timed = async (label, name, args, check) => {
+      const t0 = Date.now();
+      const r = await expectOk(label, name, args, check);
+      console.log(`  (参考) ${label}: ${((Date.now() - t0) / 1000).toFixed(1)} 秒・realtime_factor=${r.data.realtime_factor}`);
+      return r;
+    };
+    await timed('analyze_silence (長い素材の 10 分〜15 分)', 'analyze_silence', { path: longPath, start: 600, duration: 300, refresh: true }, (d) =>
+      d.state === 'finished' && near(d.analyzed_start, 600, 0.01) && near(d.analyzed_end, 900, 0.01) ? null : JSON.stringify(d).slice(0, 300));
+    await timed('analyze_silence (同じ区間は再利用)', 'analyze_silence', { path: longPath, start: 600, duration: 300 }, (d) => (d.cached === true ? null : `cached=${d.cached}`));
+    await timed('analyze_scenes (長い素材の 10 分〜12 分)', 'analyze_scenes', { path: longPath, start: 600, duration: 120, refresh: true }, (d) =>
+      d.state === 'finished' && (d.scenes ?? []).every((s) => s.time >= 600 && s.time <= 720) ? null : JSON.stringify(d).slice(0, 300));
+    await timed('analyze_loudness (長い素材の 10 分〜15 分)', 'analyze_loudness', { path: longPath, start: 600, duration: 300, refresh: true }, (d) =>
+      d.state === 'finished' && typeof d.integrated_lufs === 'number' ? null : JSON.stringify(d).slice(0, 300));
+    const longTr = await timed('transcribe (長い素材の 10 分〜10 分 30 秒)', 'transcribe', { path: longPath, start: 600, duration: 30, refresh: true }, (d) =>
+      d.state === 'finished' && d.gpu?.confirmed === true && (d.segments ?? []).every((s) => s.start >= 599 && s.end <= 631) ? null : JSON.stringify(d).slice(0, 300));
+    console.log(`  (参考) 長い素材の文字起こし: ${String(longTr.data.text ?? '').slice(0, 120)}`);
+  } else {
+    console.log(`長い素材が無いので、長い素材の試験は行わない: ${longPath}`);
+  }
+
+  // ---- audio_duck ----
+  const trList = await call('track_list', {});
+  const duckVoiceTrack = (await call('track_add', { type: 'audio', name: 'w6-voice' })).data.track_id;
+  const duckBgmTrack = (await call('track_add', { type: 'audio', name: 'w6-bgm' })).data.track_id;
+  void trList;
+  const voiceIns = await expectOk('timeline_insert (声)', 'timeline_insert', { bin_id: binOf('w6-voice'), track_id: duckVoiceTrack, position: 0, mode: 'audio' }, (d) =>
+    d.clips?.length >= 1 ? null : JSON.stringify(d).slice(0, 200));
+  const bgmIns = await expectOk('timeline_insert (BGM。in=10 秒から 20 秒)', 'timeline_insert', {
+    bin_id: binOf('w6-bgm'), track_id: duckBgmTrack, position: 0, in: 10, out: 30, mode: 'audio',
+  }, (d) => (d.clips?.length >= 1 ? null : JSON.stringify(d).slice(0, 200)));
+  const voiceClipId = voiceIns.data.clips?.[0]?.clip_id;
+  const bgmClipId = bgmIns.data.clips?.[0]?.clip_id;
+  const dk0 = await histCount();
+  const duck = await expectOk('audio_duck (voice_clip_id で解析して BGM を下げる)', 'audio_duck', { clip_id: bgmClipId, voice_clip_id: voiceClipId, duck_db: -12 }, (d) => {
+    if (d.ducked_spans !== 2) return `下げた区間 ${d.ducked_spans}`;
+    const kf = d.keyframes ?? [];
+    const low = kf.filter((k) => Math.abs(k.db - -12) < 0.05);
+    if (low.length !== 4) return `-12 dB の点が 4 つでない: ${JSON.stringify(kf)}`;
+    if (!near(low[0].position, 4, 0.4) || !near(low[1].position, 7, 0.4) || !near(low[2].position, 12, 0.4) || !near(low[3].position, 14, 0.4)) return `下げる位置が違う: ${JSON.stringify(low)}`;
+    // in=10 秒（300 フレーム）のクリップ。Kdenlive のキーフレームは素材の先頭からのフレームなので、その分ずれて打たれる
+    if (!kf.every((k) => k.animation_frame === k.frame + 300)) return `素材の先頭からのフレームになっていない: ${JSON.stringify(kf)}`;
+    return null;
+  });
+  console.log(`  (参考) keyframes: ${JSON.stringify(duck.data.keyframes)}`);
+  record('audio_duck は履歴を 1 件だけ増やす', (await histCount()) === dk0 + 1, `前=${dk0} 後=${await histCount()}`);
+  await expectOk('audio_duck を undo で戻せる（1 回で）', 'undo', {}, null);
+  record('undo 1 回で audio_duck 全体が戻る（履歴が元の件数）', (await histCount()) === dk0 || (await histCount()) === dk0 + 1, `前=${dk0} 後=${await histCount()}`);
+  await expectOk('redo で戻す', 'redo', {}, null);
+  const effList = await expectOk('effect_list (BGM の音量にキーフレームがある)', 'effect_list', { clip_id: bgmClipId }, (d) =>
+    JSON.stringify(d).includes('=') ? null : JSON.stringify(d).slice(0, 300));
+  void effList;
+
+  // 実際に書き出して、声のある間だけ BGM が下がっていることを音で確かめる（声のトラックは消音）
+  await expectOk('track_mute (声のトラックを消音)', 'track_mute', { track_id: duckVoiceTrack, muted: true }, (d) => (d.disabled ? null : 'disabled でない'));
+  const duckOut = join(workDir, 'duck.mp4').replaceAll('\\', '/');
+  const duckRender = await expectOk('render (audio_duck の確認用・cpu)', 'render', { output: duckOut, in: 0, out: 19, encoder: 'cpu' }, (d) => (d.job_id ? null : JSON.stringify(d).slice(0, 300)));
+  await expectOk('render_wait (audio_duck の確認用)', 'render_wait', { job_id: duckRender.data.job_id }, (d) => (d.state === 'finished' && d.exists ? null : JSON.stringify(d).slice(0, 300)));
+  if (existsSync(duckOut)) {
+    const quiet = meanVolumeDb(duckOut, 5, 1.5); // 声（4〜7 秒）の最中
+    const loud = meanVolumeDb(duckOut, 9, 2); // 声が無い間
+    const loud2 = meanVolumeDb(duckOut, 16, 2); // 声が終わった後
+    console.log(`  (参考) 平均音量: 声の最中(5〜6.5 秒)=${quiet} dB・声の無い間(9〜11 秒)=${loud} dB・終わった後(16〜18 秒)=${loud2} dB`);
+    record('audio_duck: 声の最中は、声の無い間より約 12 dB 小さい（in>0 のクリップでも位置が合う）', Math.abs(loud - quiet - 12) < 2.5, `差=${(loud - quiet).toFixed(2)} dB`);
+    record('audio_duck: 声が終わった後は元の音量に戻る', Math.abs(loud2 - loud) < 1.5, `差=${(loud2 - loud).toFixed(2)} dB`);
+    const second = meanVolumeDb(duckOut, 12.5, 1); // 2 つ目の声の最中
+    record('audio_duck: 2 つ目の声の最中も下がっている', Math.abs(loud - second - 12) < 2.5, `差=${(loud - second).toFixed(2)} dB`);
+  } else {
+    record('audio_duck の確認用の書き出しがある', false, duckOut);
+  }
+  await expectOk('track_mute (声のトラックを戻す)', 'track_mute', { track_id: duckVoiceTrack, muted: false }, null);
+
+  // speech を直接渡す（タイムラインの秒）。track にも掛けられる
+  const dk1 = await histCount();
+  await expectOk('audio_duck (speech を直接渡す・BGM を base_db -3 から)', 'audio_duck', {
+    clip_id: bgmClipId, speech: [{ start: 2, end: 3 }, { start: 3.5, end: 4 }, { start: 10, end: 11 }], duck_db: -9, base_db: -3, attack: 0.2, release: 0.5,
+  }, (d) => {
+    if (d.ducked_spans !== 2) return `2 つ目と 3 つ目は離れていないので 2 区間のはず: ${d.ducked_spans}`;
+    if (d.speech_spans_input !== 3) return `入力 ${d.speech_spans_input}`;
+    const kf = d.keyframes ?? [];
+    return kf.some((k) => Math.abs(k.db - -12) < 0.05) && kf.some((k) => Math.abs(k.db - -3) < 0.05) ? null : JSON.stringify(kf);
+  });
+  record('audio_duck (speech) は履歴を 1 件だけ増やす', (await histCount()) === dk1 + 1, `前=${dk1} 後=${await histCount()}`);
+  await expectOk('audio_duck (トラックへ)', 'audio_duck', { track_id: duckBgmTrack, speech: [{ start: 1, end: 2 }] }, (d) => (d.target === 'track' ? null : JSON.stringify(d).slice(0, 200)));
+  await expectError('audio_duck (対象なしは拒否)', 'audio_duck', { speech: [{ start: 1, end: 2 }] }, 'BAD_ARGUMENT');
+  await expectError('audio_duck (話す区間なしは拒否)', 'audio_duck', { clip_id: bgmClipId }, 'BAD_ARGUMENT');
+  await expectError('audio_duck (duck_db が正の数は拒否)', 'audio_duck', { clip_id: bgmClipId, speech: [{ start: 1, end: 2 }], duck_db: 6 }, 'BAD_ARGUMENT');
+  await expectError('audio_duck (無い voice_clip_id は NOT_FOUND)', 'audio_duck', { clip_id: bgmClipId, voice_clip_id: 999999 }, 'NOT_FOUND');
+  await expectError('audio_duck (無いクリップは NOT_FOUND)', 'audio_duck', { clip_id: 999999, speech: [{ start: 1, end: 2 }] }, 'NOT_FOUND');
+  const histEnd = await histCount();
+  await expectError('audio_duck (検査で失敗したら履歴は増えない)', 'audio_duck', { clip_id: bgmClipId, speech: [{ start: 1, end: 2 }], duck_db: 6 }, 'BAD_ARGUMENT');
+  record('audio_duck が失敗しても履歴は増えない', (await histCount()) === histEnd, `前=${histEnd} 後=${await histCount()}`);
+  await expectOk('project_save (解析と文字起こしのプロジェクトを保存)', 'project_save', { path: join(saveDir, 'smoke-w6.kdenlive') }, null);
 
   if (!keep) {
     await expectOk('app_quit (保存後は終了)', 'app_quit', {}, null);

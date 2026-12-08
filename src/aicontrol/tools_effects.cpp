@@ -12,6 +12,8 @@
 
 #include "assets/model/assetcommand.hpp"
 #include "assets/model/assetparametermodel.hpp"
+#include "bin/projectclip.h"
+#include "bin/projectitemmodel.h"
 #include "core.h"
 #include "definitions.h"
 #include "effects/effectsrepository.hpp"
@@ -21,9 +23,13 @@
 #include "project/projectmanager.h"
 #include "timeline2/model/timelineitemmodel.hpp"
 
+#include <QApplication>
+#include <QMap>
 #include <QSet>
+#include <QTimer>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -529,6 +535,63 @@ ToolResult fade(const QJsonObject &args)
                                            : QStringLiteral("フェード%1を消しました").arg(fromStart ? QStringLiteral("イン") : QStringLiteral("アウト")));
 }
 
+// ---- audio_volume / audio_duck の共通部品 ----
+
+/** 映像側のクリップを渡された時は、音声の相方の clip_id に置き換える */
+bool resolveAudioPartner(const std::shared_ptr<TimelineItemModel> &tl, const QJsonObject &args, QJsonObject &resolvedArgs, ToolResult &fail)
+{
+    resolvedArgs = args;
+    if (hasNumber(args, QStringLiteral("clip_id"))) {
+        const int clipId = argInt(args, QStringLiteral("clip_id"), -1);
+        if (tl->isClip(clipId) && tl->getClipTrackId(clipId) != -1 && tl->getClipState(clipId).first == PlaylistState::VideoOnly) {
+            const int partner = tl->getClipSplitPartner(clipId);
+            if (partner < 0 || !tl->isClip(partner) || tl->getClipTrackId(partner) == -1) {
+                fail = ToolResult::fail(Code::BadArgument, QStringLiteral("このクリップには音声がありません"));
+                return false;
+            }
+            resolvedArgs.insert(QStringLiteral("clip_id"), partner);
+        }
+    }
+    return true;
+}
+
+/** 音量（volume）のエフェクトを探し、無ければ足す。すでにあるものはそのまま使う（トラック・マスターは組み込みのもの） */
+bool findOrAddVolume(const Target &t, std::shared_ptr<EffectItemModel> &volume, int &row, ToolResult &fail)
+{
+    const int count = t.stack->rowCount();
+    for (int i = 0; i < count; ++i) {
+        auto e = effectAt(t, i);
+        if (e && e->getAssetId() == QLatin1String("volume")) {
+            volume = e;
+            row = i;
+            return true;
+        }
+    }
+    QSet<int> before;
+    for (int i = 0; i < count; ++i) {
+        if (auto item = t.stack->getEffectStackRow(i)) {
+            before.insert(item->getId());
+        }
+    }
+    if (!t.stack->appendEffect(QStringLiteral("volume"), false)) {
+        fail = ToolResult::fail(Code::Failed, QStringLiteral("音量のエフェクトを付けられませんでした"));
+        return false;
+    }
+    const int after = t.stack->rowCount();
+    for (int i = 0; i < after; ++i) {
+        auto item = t.stack->getEffectStackRow(i);
+        if (item && !before.contains(item->getId())) {
+            volume = std::dynamic_pointer_cast<EffectItemModel>(item);
+            row = i;
+        }
+    }
+    if (!volume) {
+        fail = ToolResult::fail(Code::Failed, QStringLiteral("付けた音量のエフェクトを一覧から見つけられませんでした"));
+        return false;
+    }
+    return true;
+}
+
 // ---- audio_volume ----
 
 ToolResult audioVolume(const QJsonObject &args)
@@ -541,20 +604,12 @@ ToolResult audioVolume(const QJsonObject &args)
     if (db < -100.0 || db > 50.0) {
         return ToolResult::fail(Code::BadArgument, QStringLiteral("db は -100 から 50 の間にしてください"));
     }
-    // 映像側のクリップを渡された時は、音声の相方へ付ける
-    QJsonObject resolvedArgs = args;
-    if (hasNumber(args, QStringLiteral("clip_id"))) {
-        const int clipId = argInt(args, QStringLiteral("clip_id"), -1);
-        if (tl->isClip(clipId) && tl->getClipTrackId(clipId) != -1 && tl->getClipState(clipId).first == PlaylistState::VideoOnly) {
-            const int partner = tl->getClipSplitPartner(clipId);
-            if (partner < 0 || !tl->isClip(partner) || tl->getClipTrackId(partner) == -1) {
-                return ToolResult::fail(Code::BadArgument, QStringLiteral("このクリップには音声がありません"));
-            }
-            resolvedArgs.insert(QStringLiteral("clip_id"), partner);
-        }
+    QJsonObject resolvedArgs;
+    ToolResult fail;
+    if (!resolveAudioPartner(tl, args, resolvedArgs, fail)) {
+        return fail;
     }
     Target t;
-    ToolResult fail;
     if (!resolveTarget(tl, resolvedArgs, t, fail)) {
         return fail;
     }
@@ -563,39 +618,10 @@ ToolResult audioVolume(const QJsonObject &args)
                                 QStringLiteral("音量を変えられるのは音声トラックです。track_list の type=audio の track_id を指定してください"));
     }
 
-    // すでにある音量のエフェクト（トラック・マスターは組み込みのもの）を探し、なければ足す
     std::shared_ptr<EffectItemModel> volume;
     int row = -1;
-    const int count = t.stack->rowCount();
-    for (int i = 0; i < count; ++i) {
-        auto e = effectAt(t, i);
-        if (e && e->getAssetId() == QLatin1String("volume")) {
-            volume = e;
-            row = i;
-            break;
-        }
-    }
-    if (!volume) {
-        QSet<int> before;
-        for (int i = 0; i < count; ++i) {
-            if (auto item = t.stack->getEffectStackRow(i)) {
-                before.insert(item->getId());
-            }
-        }
-        if (!t.stack->appendEffect(QStringLiteral("volume"), false)) {
-            return ToolResult::fail(Code::Failed, QStringLiteral("音量のエフェクトを付けられませんでした"));
-        }
-        const int after = t.stack->rowCount();
-        for (int i = 0; i < after; ++i) {
-            auto item = t.stack->getEffectStackRow(i);
-            if (item && !before.contains(item->getId())) {
-                volume = std::dynamic_pointer_cast<EffectItemModel>(item);
-                row = i;
-            }
-        }
-        if (!volume) {
-            return ToolResult::fail(Code::Failed, QStringLiteral("付けた音量のエフェクトを一覧から見つけられませんでした"));
-        }
+    if (!findOrAddVolume(t, volume, row, fail)) {
+        return fail;
     }
     if (!setParam(volume, QStringLiteral("level"), QString::number(db, 'g', 10), fail)) {
         return fail;
@@ -608,6 +634,328 @@ ToolResult audioVolume(const QJsonObject &args)
     data.insert(QStringLiteral("db"), db);
     data.insert(QStringLiteral("effect"), effectJson(row, volume, true));
     return ToolResult::ok(data, QStringLiteral("音量を %1 dB にしました").arg(db));
+}
+
+// ---- audio_duck ----
+
+struct SpeechSpan
+{
+    double start{0}; // タイムラインの秒
+    double end{0};
+};
+
+struct VoiceSource
+{
+    QString path;
+    double srcStart{0}; // 素材ファイルの秒
+    double srcEnd{0};
+    int position{0}; // タイムライン上の位置（フレーム）
+    int in{0};       // クリップの in（フレーム）
+};
+
+/** キーフレームの文字列（"0=-6;30=-12" など）か数値の文字列から、最初の値を取り出す */
+double firstKeyframeValue(const QString &text, double fallback)
+{
+    const QString t = text.trimmed();
+    bool ok = false;
+    const double plain = t.toDouble(&ok);
+    if (ok) {
+        return plain;
+    }
+    const int eq = int(t.indexOf(QLatin1Char('=')));
+    if (eq < 0) {
+        return fallback;
+    }
+    const double v = t.mid(eq + 1).section(QLatin1Char(';'), 0, 0).toDouble(&ok);
+    return ok ? v : fallback;
+}
+
+double duckArg(const QJsonObject &args, const QString &key, double fallback)
+{
+    return hasNumber(args, key) ? args.value(key).toDouble() : fallback;
+}
+
+/** 話している区間（タイムラインの秒）に合わせて、音量のキーフレームを打つ。undo のマクロは呼び出し側が持つ */
+ToolResult applyDuck(const QJsonObject &args, const QList<SpeechSpan> &speech)
+{
+    auto tl = currentTimeline();
+    const double fps = pCore->getCurrentFps();
+    const double duckDb = duckArg(args, QStringLiteral("duck_db"), -12.0);
+    const double attack = duckArg(args, QStringLiteral("attack"), 0.3);
+    const double release = duckArg(args, QStringLiteral("release"), 0.8);
+
+    QJsonObject resolved;
+    ToolResult fail;
+    if (!resolveAudioPartner(tl, args, resolved, fail)) {
+        return fail;
+    }
+    Target t;
+    if (!resolveTarget(tl, resolved, t, fail)) {
+        return fail;
+    }
+    if (t.kind == QLatin1String("track") && !t.audioTrack) {
+        return ToolResult::fail(Code::BadArgument,
+                                QStringLiteral("音量を変えられるのは音声トラックです。track_list の type=audio の track_id を指定してください"));
+    }
+    int origin = 0;
+    int length = 0;
+    // Kdenlive のエフェクトのキーフレームは、クリップの先頭ではなく素材の先頭からのフレームで持つ（in があれば、その分だけずれる）
+    int sourceIn = 0;
+    if (t.kind == QLatin1String("clip")) {
+        origin = tl->getClipPosition(t.id);
+        length = tl->getClipPlaytime(t.id);
+        sourceIn = tl->getClipIn(t.id);
+    } else {
+        length = tl->duration();
+    }
+    if (length <= 0) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("下げる対象の長さが 0 です"));
+    }
+
+    std::shared_ptr<EffectItemModel> volume;
+    int row = -1;
+    if (!findOrAddVolume(t, volume, row, fail)) {
+        return fail;
+    }
+    // 下げない時の音量。省略なら、今の音量（最初のキーフレームの値）を保つ
+    double baseDb = 0.0;
+    if (hasNumber(args, QStringLiteral("base_db"))) {
+        baseDb = args.value(QStringLiteral("base_db")).toDouble();
+    } else {
+        const QModelIndex ix = volume->getParamIndexFromName(QStringLiteral("level"));
+        if (ix.isValid()) {
+            baseDb = firstKeyframeValue(volume->data(ix, AssetParameterModel::ValueRole).toString(), 0.0);
+        }
+    }
+
+    const int attackFrames = std::max(1, int(std::llround(attack * fps)));
+    const int releaseFrames = std::max(1, int(std::llround(release * fps)));
+    // クリップの先頭を 0 とするフレームの区間にして、時間順に並べ、間が短いものはつなぐ（戻りきる前に次の話が始まるため）
+    QList<QPair<int, int>> spans;
+    for (const SpeechSpan &s : speech) {
+        int a = int(std::llround(s.start * fps)) - origin;
+        int b = int(std::llround(s.end * fps)) - origin;
+        if (b <= 0 || a >= length || b <= a) {
+            continue;
+        }
+        spans.append({std::max(a, 0), std::min(b, length)});
+    }
+    std::sort(spans.begin(), spans.end());
+    QList<QPair<int, int>> merged;
+    for (const auto &s : std::as_const(spans)) {
+        if (!merged.isEmpty() && s.first - merged.last().second <= attackFrames + releaseFrames) {
+            merged.last().second = std::max(merged.last().second, s.second);
+        } else {
+            merged.append(s);
+        }
+    }
+
+    const double lowDb = baseDb + duckDb;
+    QMap<int, double> points;
+    points.insert(0, baseDb);
+    for (const auto &s : std::as_const(merged)) {
+        const int down = s.first - attackFrames;
+        if (down <= 0) {
+            // 下がり始めがクリップの頭より前。頭の時点の途中の値から始める
+            points.insert(0, baseDb + duckDb * double(attackFrames - s.first) / double(attackFrames));
+        } else {
+            points.insert(down, baseDb);
+        }
+        points.insert(s.first, lowDb);
+        points.insert(s.second, lowDb);
+        const int up = s.second + releaseFrames;
+        if (up < length) {
+            points.insert(up, baseDb);
+        }
+    }
+    QStringList parts;
+    QJsonArray keyframes;
+    for (auto it = points.constBegin(); it != points.constEnd(); ++it) {
+        parts << QStringLiteral("%1=%2").arg(it.key() + sourceIn).arg(it.value(), 0, 'f', 2);
+        QJsonObject k;
+        k.insert(QStringLiteral("frame"), it.key());
+        k.insert(QStringLiteral("animation_frame"), it.key() + sourceIn);
+        k.insert(QStringLiteral("position"), std::round(double(origin + it.key()) / fps * 1000.0) / 1000.0);
+        k.insert(QStringLiteral("db"), std::round(it.value() * 100.0) / 100.0);
+        keyframes.append(k);
+    }
+    if (!setParam(volume, QStringLiteral("level"), parts.join(QLatin1Char(';')), fail)) {
+        return fail;
+    }
+    QJsonObject data;
+    data.insert(QStringLiteral("target"), t.kind);
+    if (t.id >= 0) {
+        data.insert(t.kind == QLatin1String("clip") ? QStringLiteral("clip_id") : QStringLiteral("track_id"), t.id);
+    }
+    data.insert(QStringLiteral("base_db"), baseDb);
+    data.insert(QStringLiteral("duck_db"), duckDb);
+    data.insert(QStringLiteral("attack_seconds"), attack);
+    data.insert(QStringLiteral("release_seconds"), release);
+    data.insert(QStringLiteral("speech_spans_input"), int(speech.size()));
+    data.insert(QStringLiteral("ducked_spans"), int(merged.size()));
+    data.insert(QStringLiteral("keyframes"), keyframes);
+    data.insert(QStringLiteral("effect"), effectJson(row, volume, true));
+    return ToolResult::ok(data, QStringLiteral("BGM の音量を、話している %1 か所で %2 dB 下げました").arg(merged.size()).arg(duckDb));
+}
+
+/** 次々に解析するラムダは自分自身を持つ循環なので、終わったら空にして壊す。実行中のラムダを自分で壊さないよう、次のイベントで行う */
+void releaseStep(const std::shared_ptr<std::function<void(int)>> &step)
+{
+    QTimer::singleShot(0, qApp, [step]() { *step = nullptr; });
+}
+
+ToolResult applyDuckWithUndo(const QJsonObject &args, const QList<SpeechSpan> &speech)
+{
+    // 解析を待っている間に、ダイアログが開いた・プロジェクトが変わったことがある
+    if (QApplication::activeModalWidget()) {
+        return dialogOpenResult();
+    }
+    if (auto problem = checkProject()) {
+        return *problem;
+    }
+    UndoMacro macro(QStringLiteral("BGM を話している間だけ下げる"));
+    ToolResult result = applyDuck(args, speech);
+    if (result.isError) {
+        macro.rollback();
+    } else {
+        macro.commit();
+    }
+    return result;
+}
+
+void audioDuck(const QJsonObject &args, ToolReply reply)
+{
+    auto tl = currentTimeline();
+    const double duckDb = duckArg(args, QStringLiteral("duck_db"), -12.0);
+    if (duckDb > 0.0 || duckDb < -60.0) {
+        reply(ToolResult::fail(Code::BadArgument, QStringLiteral("duck_db（下げる量）は -60 から 0 の間（負の数）にしてください。例: -12")));
+        return;
+    }
+    const double attack = duckArg(args, QStringLiteral("attack"), 0.3);
+    const double release = duckArg(args, QStringLiteral("release"), 0.8);
+    if (attack < 0.0 || attack > 30.0 || release < 0.0 || release > 30.0) {
+        reply(ToolResult::fail(Code::BadArgument, QStringLiteral("attack（下げる時間）と release（戻す時間）は 0 から 30 秒にしてください")));
+        return;
+    }
+    // 対象を先に確かめる（無駄な解析をしないため）
+    {
+        QJsonObject resolved;
+        ToolResult fail;
+        Target t;
+        if (!resolveAudioPartner(tl, args, resolved, fail) || !resolveTarget(tl, resolved, t, fail)) {
+            reply(fail);
+            return;
+        }
+        if (t.kind == QLatin1String("track") && !t.audioTrack) {
+            reply(ToolResult::fail(Code::BadArgument,
+                                   QStringLiteral("音量を変えられるのは音声トラックです。track_list の type=audio の track_id を指定してください")));
+            return;
+        }
+    }
+    // 話している区間: speech（タイムラインの秒）と、声のクリップ（解析する）
+    QList<SpeechSpan> given;
+    for (const QJsonValue &v : args.value(QStringLiteral("speech")).toArray()) {
+        const QJsonObject o = v.toObject();
+        if (!o.value(QStringLiteral("start")).isDouble() || !o.value(QStringLiteral("end")).isDouble()) {
+            reply(ToolResult::fail(Code::BadArgument, QStringLiteral("speech は {start, end}（タイムラインの秒）の配列にしてください。analyze_speech の speech "
+                                                                     "は素材の秒なので、タイムラインの秒に直して渡してください")));
+            return;
+        }
+        given.append({o.value(QStringLiteral("start")).toDouble(), o.value(QStringLiteral("end")).toDouble()});
+    }
+    QList<int> voiceIds;
+    if (hasNumber(args, QStringLiteral("voice_clip_id"))) {
+        voiceIds << argInt(args, QStringLiteral("voice_clip_id"), -1);
+    }
+    for (const QJsonValue &v : args.value(QStringLiteral("voice_clip_ids")).toArray()) {
+        voiceIds << int(std::llround(v.toDouble(-1)));
+    }
+    const double fps = pCore->getCurrentFps();
+    auto voices = std::make_shared<QList<VoiceSource>>();
+    for (const int id : std::as_const(voiceIds)) {
+        if (!tl->isClip(id) || tl->getClipTrackId(id) == -1) {
+            reply(ToolResult::fail(
+                Code::NotFound, QStringLiteral("voice_clip_id=%1 のクリップがタイムラインにありません。timeline_state で clip_id を確かめてください").arg(id)));
+            return;
+        }
+        if (std::abs(tl->getClipSpeed(id) - 1.0) > 0.0001) {
+            reply(
+                ToolResult::fail(Code::BadArgument,
+                                 QStringLiteral("速度を変えたクリップ（clip_id=%1）の声は解析できません。speech（タイムラインの秒）を渡してください").arg(id)));
+            return;
+        }
+        const QString binId = tl->getClipBinId(id);
+        auto model = pCore->projectItemModel();
+        if (!model || !model->hasClip(binId)) {
+            reply(ToolResult::fail(Code::NotFound, QStringLiteral("clip_id=%1 の素材がビンにありません").arg(id)));
+            return;
+        }
+        VoiceSource src;
+        src.path = model->getClipByBinID(binId)->url();
+        src.in = tl->getClipIn(id);
+        src.position = tl->getClipPosition(id);
+        src.srcStart = double(src.in) / fps;
+        src.srcEnd = double(src.in + tl->getClipPlaytime(id)) / fps;
+        voices->append(src);
+    }
+    if (given.isEmpty() && voices->isEmpty()) {
+        reply(ToolResult::fail(Code::BadArgument, QStringLiteral("話している区間を指定してください。speech（{start, end} "
+                                                                 "の配列。タイムラインの秒）か、voice_clip_id（声のクリップ。素材を解析して区間を求める）")));
+        return;
+    }
+    if (voices->isEmpty()) {
+        reply(applyDuckWithUndo(args, given));
+        return;
+    }
+
+    // 声のクリップを 1 本ずつ解析し（解析は 1 本ずつしか動かせない）、全部そろってからキーフレームを打つ
+    auto spans = std::make_shared<QList<SpeechSpan>>(given);
+    auto step = std::make_shared<std::function<void(int)>>();
+    *step = [=](int index) {
+        if (index >= voices->size()) {
+            auto result = applyDuckWithUndo(args, *spans);
+            releaseStep(step);
+            reply(result);
+            return;
+        }
+        const VoiceSource src = voices->at(index);
+        QJsonObject a;
+        a.insert(QStringLiteral("path"), src.path);
+        a.insert(QStringLiteral("start"), src.srcStart);
+        a.insert(QStringLiteral("end"), src.srcEnd);
+        a.insert(QStringLiteral("limit"), 100000);
+        for (const QString &key : {QStringLiteral("threshold_db"), QStringLiteral("min_silence"), QStringLiteral("min_speech"), QStringLiteral("padding")}) {
+            if (args.contains(key)) {
+                a.insert(key, args.value(key));
+            }
+        }
+        runAnalysisJob(QStringLiteral("analyze_speech"), a, [=](const ToolResult &r) {
+            if (r.isError) {
+                releaseStep(step);
+                reply(r);
+                return;
+            }
+            if (r.data.value(QStringLiteral("state")).toString() != QLatin1String("finished")) {
+                const QString jobId = r.data.value(QStringLiteral("job_id")).toString();
+                releaseStep(step);
+                reply(ToolResult::fail(Code::NotReady,
+                                       QStringLiteral("声の解析が 9 分で終わりませんでした（job_id=%1）。analysis_wait "
+                                                      "で結果を取り、speech（タイムラインの秒）に直して audio_duck へ渡してください")
+                                           .arg(jobId),
+                                       r.data));
+                return;
+            }
+            for (const QJsonValue &sv : r.data.value(QStringLiteral("speech")).toArray()) {
+                const QJsonObject o = sv.toObject();
+                // 素材の秒 → タイムラインの秒（クリップの位置と in を使う。速度は 1 倍だけを受けている）
+                const double s = double(src.position) / fps + (o.value(QStringLiteral("start")).toDouble() - src.srcStart);
+                const double e = double(src.position) / fps + (o.value(QStringLiteral("end")).toDouble() - src.srcStart);
+                spans->append({s, e});
+            }
+            (*step)(index + 1);
+        });
+    };
+    (*step)(0);
 }
 
 QJsonObject targetProps()
@@ -717,6 +1065,34 @@ void registerEffectTools(ToolRegistry &registry)
         d.edits = true;
         d.undoTitle = QStringLiteral("音量を変える");
         d.sync = audioVolume;
+        registry.add(std::move(d));
+    }
+    {
+        ToolDef d;
+        d.name = QStringLiteral("audio_duck");
+        d.description = QStringLiteral(
+            "BGM のクリップ（音声側。映像側の clip_id を渡すと相方の音声へ）・音声トラック・マスターの音量に、キーフレームを打って、話している間だけ下げる"
+            "（Kdenlive には自動で下げる機能が無いので、volume のキーフレームで作る）。話している区間は、speech（{start, end} の配列。タイムラインの秒）か、"
+            "voice_clip_id / voice_clip_ids（声のクリップ。その素材を analyze_speech で解析し、タイムラインの秒に直す。解析は最長 9 分待つ）で渡す。"
+            "話の頭の attack 秒前から下げ始め、話が終わったら release 秒かけて戻す。間が短い話は続けて下げたままにする。undo は 1 回");
+        d.inputSchema = Schema::object(merge(
+            targetProps(),
+            {{QStringLiteral("speech"), Schema::array(Schema::object({{QStringLiteral("start"), Schema::num(QStringLiteral("始まり（タイムラインの秒）"))},
+                                                                      {QStringLiteral("end"), Schema::num(QStringLiteral("終わり（タイムラインの秒）"))}},
+                                                                     {QStringLiteral("start"), QStringLiteral("end")}),
+                                                      QStringLiteral("話している区間。タイムラインの秒"))},
+             {QStringLiteral("voice_clip_id"),
+              Schema::integer(QStringLiteral("声のクリップ（timeline_state の clip_id）。素材を解析して話している区間を求める"))},
+             {QStringLiteral("voice_clip_ids"), Schema::array(Schema::integer(QString()), QStringLiteral("声のクリップが複数ある時"))},
+             {QStringLiteral("duck_db"), Schema::num(QStringLiteral("下げる量（dB。負の数）。省略は -12"))},
+             {QStringLiteral("base_db"), Schema::num(QStringLiteral("下げない時の音量（dB）。省略は今の音量（最初のキーフレームの値）"))},
+             {QStringLiteral("attack"), Schema::num(QStringLiteral("話の頭に向けて下げる時間（秒）。省略は 0.3"))},
+             {QStringLiteral("release"), Schema::num(QStringLiteral("話が終わってから戻す時間（秒）。省略は 0.8"))},
+             {QStringLiteral("threshold_db"), Schema::num(QStringLiteral("声の解析（voice_clip_id）で無音とみなす音量（dB）。省略は -35"))},
+             {QStringLiteral("min_silence"), Schema::num(QStringLiteral("声の解析で、これより短い無音は話の途切れとして数えない（秒）。省略は 0.4"))},
+             {QStringLiteral("min_speech"), Schema::num(QStringLiteral("声の解析で、これより短い話は捨てる（秒）。省略は 0.3"))},
+             {QStringLiteral("padding"), Schema::num(QStringLiteral("声の解析で、話の区間の前後を広げる秒数。省略は 0"))}}));
+        d.async = audioDuck;
         registry.add(std::move(d));
     }
 }

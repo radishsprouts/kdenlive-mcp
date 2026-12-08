@@ -126,6 +126,7 @@ void registerAllTools(ToolRegistry &registry)
     registerFrameTools(registry);
     registerRenderTools(registry);
     registerQcTools(registry);
+    registerAnalysisTools(registry);
 }
 
 QString aiTempDir()
