@@ -1253,6 +1253,21 @@ async function work6b({ workDir, histCount }) {
   await expectOk('effect_move (0 番を 1 番へ)', 'effect_move', { clip_id: vClip.clip_id, index: 0, to_index: 1 }, null);
   await expectOk('effect_enable (0 番を無効に)', 'effect_enable', { clip_id: vClip.clip_id, index: 0, enabled: false }, null);
   await expectOk('effect_enable (全部を有効に)', 'effect_enable', { clip_id: vClip.clip_id, enabled: true }, null);
+  // enabled は「有効・無効」を返す（「選ばれているか」は selected）。2 番目以降も有効なら true
+  const enList = async () => (await call('effect_list', { clip_id: vClip.clip_id })).data.effects ?? [];
+  const enState = (l) => `${l.length}個: ${l.map((e) => `${e.index}:${e.enabled}`).join(',')}`;
+  const en0 = await enList();
+  record('effect_list の enabled (2 つ以上のエフェクトが全部 true)', en0.length >= 2 && en0.every((e) => e.enabled === true), enState(en0));
+  await expectOk('effect_enable (1 番だけ無効に)', 'effect_enable', { clip_id: vClip.clip_id, index: 1, enabled: false }, null);
+  const en1 = await enList();
+  record('effect_list の enabled (1 番が false・0 番は true のまま)', en1[1]?.enabled === false && en1[0]?.enabled === true, enState(en1));
+  await expectOk('effect_enable (1 番を有効に戻す)', 'effect_enable', { clip_id: vClip.clip_id, index: 1, enabled: true }, null);
+  const en2 = await enList();
+  record('effect_list の enabled (1 番が true に戻る)', en2[1]?.enabled === true && en2[0]?.enabled === true, enState(en2));
+  await expectOk('effect_enable (もう一度 1 番を無効に)', 'effect_enable', { clip_id: vClip.clip_id, index: 1, enabled: false }, null);
+  await expectOk('undo (effect_enable を戻す)', 'undo', {}, null);
+  const en3 = await enList();
+  record('effect_list の enabled (undo で 1 番が true に戻る)', en3[1]?.enabled === true && en3[0]?.enabled === true, enState(en3));
   await expectOk('effect_copy (クリップからクリップへ)', 'effect_copy', { from: { clip_id: vClip.clip_id }, to: { clip_id: rClip.clip_id } }, (d) => (d.copied >= 1 ? null : JSON.stringify(d).slice(0, 200)));
   await expectOk('effect_save_custom', 'effect_save_custom', { clip_id: vClip.clip_id, index: 0, name: 'smoke-b-custom', overwrite: true }, (d) =>
     d.effect_id && d.path && existsSync(d.path) ? null : JSON.stringify(d).slice(0, 300));

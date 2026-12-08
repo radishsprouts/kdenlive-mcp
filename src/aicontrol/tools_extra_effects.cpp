@@ -133,7 +133,8 @@ QJsonObject effectBrief(int row, const std::shared_ptr<EffectItemModel> &effect,
     const QString id = effect->getAssetId();
     e.insert(QStringLiteral("effect_id"), id);
     e.insert(QStringLiteral("name"), EffectsRepository::get()->getName(id));
-    e.insert(QStringLiteral("enabled"), effect->isActive());
+    e.insert(QStringLiteral("enabled"), effect->isAssetEnabled());
+    e.insert(QStringLiteral("selected"), effect->isActive());
     e.insert(QStringLiteral("built_in"), effect->isBuiltIn());
     if (withParams) {
         e.insert(QStringLiteral("params"), assetParamsJson(effect));
