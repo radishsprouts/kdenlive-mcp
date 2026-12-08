@@ -309,6 +309,7 @@ void registerExtraSubtitleTools(ToolRegistry &registry)
                                         {QStringLiteral("overwrite"), Schema::boolean(QStringLiteral("既にあるファイルを上書きする。省略は false"))}},
                                        {QStringLiteral("file")});
         d.readOnly = true;
+        d.sideEffects = true;
         d.sync = subtitleExport;
         registry.add(std::move(d));
     }

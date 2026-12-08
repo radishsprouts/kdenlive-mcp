@@ -1349,6 +1349,11 @@ void ttsWait(const QJsonObject &args, ToolReply reply)
 
 } // namespace
 
+bool ttsJobsRunning()
+{
+    return activeJob() != nullptr;
+}
+
 void registerTtsTools(ToolRegistry &registry)
 {
     using namespace Schema;
@@ -1362,6 +1367,7 @@ void registerTtsTools(ToolRegistry &registry)
         d.inputSchema = object({{QStringLiteral("query"), str(QStringLiteral("キャラクター名に含まれる文字で絞る。省略は全部"))},
                                 {QStringLiteral("with_tone"), boolean(QStringLiteral("口調の節を付けるか。省略は true"))}});
         d.readOnly = true;
+        d.sideEffects = true;
         d.needsProject = false;
         d.async = ttsSpeakers;
         registry.add(std::move(d));

@@ -560,6 +560,7 @@ void registerExtraMarkerTools(ToolRegistry &registry)
                    {QStringLiteral("overwrite"), Schema::boolean(QStringLiteral("すでにあるファイルを上書きする"))}}),
             {});
         d.readOnly = true;
+        d.sideEffects = true;
         d.sync = markerExport;
         registry.add(std::move(d));
     }

@@ -8,6 +8,7 @@
 #include "toolcore.h"
 
 #include <QByteArray>
+#include <QList>
 #include <QObject>
 #include <QQueue>
 #include <QSet>
@@ -42,6 +43,8 @@ private:
     void pump();
 
     QSet<QByteArray> m_sessions;
+    /** セッションを作った順（古いものから消すため） */
+    QList<QByteArray> m_sessionOrder;
     QQueue<Pending> m_queue;
     bool m_busy{false};
     bool m_pumping{false};

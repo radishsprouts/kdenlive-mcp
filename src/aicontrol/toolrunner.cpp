@@ -11,6 +11,7 @@
 #include "timeline2/model/timelineitemmodel.hpp"
 
 #include <QApplication>
+#include <QProgressDialog>
 #include <QUndoCommand>
 #include <QWidget>
 
@@ -34,6 +35,16 @@ QJsonObject dialogInfo()
     return info;
 }
 
+/** プロジェクトを読み込み中か（起動時の自動オープン・project_open の最中） */
+static bool projectLoading()
+{
+    if (!pCore || !pCore->projectManager()) {
+        return false;
+    }
+    KdenliveDoc *doc = pCore->projectManager()->current();
+    return doc && doc->loading;
+}
+
 ToolResult dialogOpenResult()
 {
     const QJsonObject info = dialogInfo();
@@ -41,6 +52,16 @@ ToolResult dialogOpenResult()
     QJsonObject extra;
     extra.insert(QStringLiteral("dialog_title"), title);
     extra.insert(QStringLiteral("dialog_class"), info.value(QStringLiteral("class")).toString());
+    // 読み込みの進み具合のダイアログは、待てば自分で消える。利用者の操作は要らないので BUSY（待って呼び直す）で答える
+    if (qobject_cast<QProgressDialog *>(QApplication::activeModalWidget()) || projectLoading()) {
+        extra.insert(QStringLiteral("retry_after_seconds"), 2);
+        return ToolResult::fail(
+            Code::Busy,
+            QStringLiteral("Kdenlive がプロジェクトを読み込み中です（%1）。利用者の操作は要りません。2 秒ほど待ってから同じ呼び出しをやり直してください。"
+                           "kdenlive_status の project.loading が false になり dialog.open が false になれば編集できます")
+                .arg(title.isEmpty() ? QStringLiteral("進み具合のダイアログ") : title),
+            extra);
+    }
     return ToolResult::fail(Code::DialogOpen,
                             QStringLiteral("Kdenlive でダイアログ（%1）が開いているため、編集できません。利用者に、このダイアログを閉じるよう伝えてください")
                                 .arg(title.isEmpty() ? QStringLiteral("題名なし") : title),
@@ -54,7 +75,10 @@ std::optional<ToolResult> checkProject()
     }
     KdenliveDoc *doc = pCore->projectManager()->current();
     if (doc->loading) {
-        return ToolResult::fail(Code::NotReady, QStringLiteral("プロジェクトの読み込み中です。少し待ってからもう一度呼んでください"));
+        QJsonObject extra;
+        extra.insert(QStringLiteral("retry_after_seconds"), 2);
+        return ToolResult::fail(
+            Code::Busy, QStringLiteral("プロジェクトの読み込み中です。利用者の操作は要りません。2 秒ほど待ってから同じ呼び出しをやり直してください"), extra);
     }
     if (!pCore->projectManager()->getTimeline()) {
         return ToolResult::fail(Code::NoProject, QStringLiteral("タイムラインが開かれていません"));
@@ -139,6 +163,9 @@ ToolResult runInnerTool(const QString &name, const QJsonObject &args)
     }
     if (def->async || def->mayOpenDialog || !def->sync) {
         return ToolResult::fail(Code::BadArgument, QStringLiteral("batch の中では使えないツールです（長い処理かダイアログを出しうる処理）: %1").arg(name));
+    }
+    if (auto problem = validateArguments(*def, args)) {
+        return *problem;
     }
     if (def->needsProject) {
         if (auto problem = checkProject()) {

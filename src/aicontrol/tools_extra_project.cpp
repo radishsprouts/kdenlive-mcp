@@ -33,6 +33,7 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QMetaObject>
+#include <QPointer>
 #include <QSet>
 #include <QTextDocumentFragment>
 #include <QThread>
@@ -40,9 +41,18 @@
 
 namespace AiControl {
 
-namespace {
-
-using namespace H;
+bool mediaJobsRunning()
+{
+    if (!pCore || !pCore->projectItemModel()) {
+        return false;
+    }
+    for (const QString &id : pCore->projectItemModel()->getAllClipIds()) {
+        if (pCore->taskManager.hasPendingJob(ObjectId(KdenliveObjectType::BinClip, id.toInt(), QUuid()))) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /** 素材の読み込みなどのジョブが全部終わるまで、イベントを回しながら待つ。
  *  プロファイルの変更はジョブを全部止めるが、読み込み中のジョブは画面のスレッドの応答を待っているので、
@@ -52,14 +62,7 @@ bool waitTasksIdle(int ms)
     QElapsedTimer timer;
     timer.start();
     for (;;) {
-        bool busy = false;
-        for (const QString &id : pCore->projectItemModel()->getAllClipIds()) {
-            if (pCore->taskManager.hasPendingJob(ObjectId(KdenliveObjectType::BinClip, id.toInt(), QUuid()))) {
-                busy = true;
-                break;
-            }
-        }
-        if (!busy) {
+        if (!mediaJobsRunning()) {
             return true;
         }
         if (timer.elapsed() > ms) {
@@ -69,6 +72,10 @@ bool waitTasksIdle(int ms)
         QThread::msleep(20);
     }
 }
+
+namespace {
+
+using namespace H;
 
 // ---- action_list / action_trigger ----
 
@@ -282,6 +289,10 @@ ToolResult projectSetProfile(const QJsonObject &args)
         data.insert(QStringLiteral("profile"), currentProfileJson());
         return ToolResult::ok(data, QStringLiteral("すでにそのプロファイルです（何もしませんでした）"));
     }
+    if (frameJobsRunning()) {
+        return ToolResult::fail(
+            Code::Busy, QStringLiteral("frame_preview・contact_sheet がフレームを描いている最中です。2 秒ほど待ってから同じ呼び出しをやり直してください"));
+    }
     if (!waitTasksIdle(60000)) {
         return ToolResult::fail(
             Code::NotReady,
@@ -297,9 +308,22 @@ ToolResult projectSetProfile(const QJsonObject &args)
                     Code::Unsaved,
                     QStringLiteral("未保存の変更があるため、作り直せません。project_save で保存するか、捨ててよいなら force: true を付けてください"));
             }
+            // 変更済みの印は、作り直しが成功するまでの間だけ落とす（失敗・キャンセルなら元の印とプロファイルに戻す）
+            const QString oldProfilePath = current->path();
+            const bool wasModified = doc->isModified();
+            QPointer<KdenliveDoc> keep(doc);
             doc->setModified(false);
             pCore->setCurrentProfile(path);
             manager->newFile(path, false);
+            if (manager->current() == keep.data()) {
+                if (keep && wasModified) {
+                    keep->setModified(true);
+                }
+                pCore->setCurrentProfile(oldProfilePath);
+                return ToolResult::fail(
+                    Code::Failed,
+                    QStringLiteral("プロジェクトを作り直せませんでした（実行中の処理があるか、ダイアログでキャンセルされました）。元のプロジェクトのままです"));
+            }
         } else {
             if (doc->url().isEmpty() || doc->isModified()) {
                 return ToolResult::fail(Code::Unsaved,
@@ -667,7 +691,7 @@ void registerExtraProjectTools(ToolRegistry &registry)
         d.inputSchema = Schema::object({{QStringLiteral("filter"), Schema::str(QStringLiteral("名前・表示名・分野に含まれる語"))},
                                         {QStringLiteral("only_enabled"), Schema::boolean(QStringLiteral("今使えるものだけ"))},
                                         {QStringLiteral("limit"), Schema::integer(QStringLiteral("返す件数の上限（既定 100、最大 1000）"))},
-                                        {QStringLiteral("offset"), Schema::integer(QStringLiteral("読み飛ばす件数"))}});
+                                        {QStringLiteral("offset"), Schema::integerRange(QStringLiteral("読み飛ばす件数（0 以上）"), 0)}});
         d.readOnly = true;
         d.needsProject = false;
         d.sync = actionList;

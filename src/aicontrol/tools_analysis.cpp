@@ -1485,6 +1485,11 @@ void runAnalysisJob(const QString &kind, const QJsonObject &args, ToolReply repl
     runJob(kind, args, std::move(reply));
 }
 
+bool analysisJobsRunning()
+{
+    return activeJob() != nullptr;
+}
+
 void registerAnalysisTools(ToolRegistry &registry)
 {
     using namespace Schema;
@@ -1511,6 +1516,7 @@ void registerAnalysisTools(ToolRegistry &registry)
             sourceProps(), {{QStringLiteral("threshold_db"), num(QStringLiteral("無音とみなす音量（dB）。省略は -35。小さいほど静かな所だけが無音になる"))},
                             {QStringLiteral("min_duration"), num(QStringLiteral("無音として数える最短の長さ（秒）。省略は 0.5"))}}));
         d.readOnly = true;
+        d.sideEffects = true;
         d.needsProject = false;
         d.async = [](const QJsonObject &args, ToolReply reply) { runJob(QStringLiteral("analyze_silence"), args, reply); };
         registry.add(std::move(d));
@@ -1528,6 +1534,7 @@ void registerAnalysisTools(ToolRegistry &registry)
                                               {QStringLiteral("min_speech"), num(QStringLiteral("これより短い話の区間は捨てる（秒）。省略は 0.3"))},
                                               {QStringLiteral("padding"), num(QStringLiteral("話の区間の前後を広げる秒数。省略は 0"))}}));
         d.readOnly = true;
+        d.sideEffects = true;
         d.needsProject = false;
         d.async = [](const QJsonObject &args, ToolReply reply) { runJob(QStringLiteral("analyze_speech"), args, reply); };
         registry.add(std::move(d));
@@ -1543,6 +1550,7 @@ void registerAnalysisTools(ToolRegistry &registry)
                             {QStringLiteral("width"), integer(QStringLiteral("縮小する横幅（px）64〜1280。省略は 320"))},
                             {QStringLiteral("min_gap"), num(QStringLiteral("この秒数より近い検出は 1 つにまとめる。省略は 0.5"))}}));
         d.readOnly = true;
+        d.sideEffects = true;
         d.needsProject = false;
         d.async = [](const QJsonObject &args, ToolReply reply) { runJob(QStringLiteral("analyze_scenes"), args, reply); };
         registry.add(std::move(d));
@@ -1557,6 +1565,7 @@ void registerAnalysisTools(ToolRegistry &registry)
             sourceProps(), {{QStringLiteral("peaks"), integer(QStringLiteral("返す山の数。省略は 10"))},
                             {QStringLiteral("peak_window"), num(QStringLiteral("山を数える窓の長さ（秒）。窓ごとに最大の 1 点を取る。省略は 10"))}}));
         d.readOnly = true;
+        d.sideEffects = true;
         d.needsProject = false;
         d.async = [](const QJsonObject &args, ToolReply reply) { runJob(QStringLiteral("analyze_loudness"), args, reply); };
         registry.add(std::move(d));
@@ -1578,6 +1587,7 @@ void registerAnalysisTools(ToolRegistry &registry)
                         {QStringLiteral("prompt"), str(QStringLiteral("固有名詞や言い回しの手掛かり。単語の羅列ではなく、普通の文の形で書く"))},
                         {QStringLiteral("max_segment_chars"), integer(QStringLiteral("1 つの字幕（セグメント）の最大の文字数。省略は 0（whisper の既定）"))}}));
         d.readOnly = true;
+        d.sideEffects = true;
         d.needsProject = false;
         d.async = [](const QJsonObject &args, ToolReply reply) { runJob(QStringLiteral("transcribe"), args, reply); };
         registry.add(std::move(d));
@@ -1603,6 +1613,7 @@ void registerAnalysisTools(ToolRegistry &registry)
         d.description = QStringLiteral("実行中の解析・文字起こしを中止する（ffmpeg / whisper-cli のプロセスも止める）");
         d.inputSchema = object({{QStringLiteral("job_id"), str(QStringLiteral("解析・文字起こしのツールが返した job_id"))}}, {QStringLiteral("job_id")});
         d.readOnly = true;
+        d.sideEffects = true;
         d.needsProject = false;
         d.sync = toolAnalysisAbort;
         registry.add(std::move(d));

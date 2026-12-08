@@ -14,6 +14,7 @@
 #include <functional>
 
 class QTcpSocket;
+class QTimer;
 
 namespace AiControl {
 
@@ -23,6 +24,8 @@ struct HttpRequest
     QByteArray path;
     /** キーは小文字 */
     QHash<QByteArray, QByteArray> headers;
+    /** 同じ名前のヘッダが2回以上あったもの（キーは小文字）。後のものが勝つ形にせず、認証・Content-Length では拒否する */
+    QSet<QByteArray> duplicateHeaders;
     QByteArray body;
 };
 
@@ -65,7 +68,10 @@ private:
     void process(QTcpSocket *socket);
     void dispatch(QTcpSocket *socket, const HttpRequest &request, bool keepAlive);
     void writeReply(QTcpSocket *socket, const HttpReply &reply, bool keepAlive);
-    void rejectAndClose(QTcpSocket *socket, int status, const QString &message);
+    void rejectAndClose(QTcpSocket *socket, int status, const QString &message, const QByteArray &wwwAuthenticate = QByteArray());
+    /** 接続のアイドルタイマー（要求を待っている間だけ動かす。切れたら接続を捨てる） */
+    void armIdle(QTcpSocket *socket);
+    void disarmIdle(QTcpSocket *socket);
     bool authorized(const HttpRequest &request) const;
     bool hostAllowed(const HttpRequest &request) const;
 
@@ -75,6 +81,7 @@ private:
     QHash<QTcpSocket *, QByteArray> m_buffers;
     QSet<QTcpSocket *> m_busy;
     QSet<QTcpSocket *> m_continueSent;
+    QHash<QTcpSocket *, QTimer *> m_idleTimers;
 };
 
 } // namespace AiControl

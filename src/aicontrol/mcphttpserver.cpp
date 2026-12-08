@@ -19,6 +19,8 @@ namespace {
 constexpr int MaxHeaderBytes = 64 * 1024;
 constexpr qint64 MaxBodyBytes = 32 * 1024 * 1024;
 constexpr int MaxConnections = 8;
+/** 要求を待っている接続が、何も送らずにいられる最長（ミリ秒）。これを過ぎたら切って、接続の枠を空ける */
+constexpr int IdleTimeoutMs = 30 * 1000;
 
 QByteArray statusText(int status)
 {
@@ -104,6 +106,7 @@ void McpHttpServer::close()
     m_buffers.clear();
     m_busy.clear();
     m_continueSent.clear();
+    m_idleTimers.clear();
 }
 
 void McpHttpServer::onNewConnection()
@@ -117,23 +120,56 @@ void McpHttpServer::onNewConnection()
         }
         socket->setParent(this);
         m_buffers.insert(socket, QByteArray());
+        armIdle(socket);
         connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
             m_buffers[socket].append(socket->readAll());
+            if (!m_busy.contains(socket)) {
+                armIdle(socket); // 受け取るたびに数え直す（ゆっくり送ってくる相手も、完了しなければ上限で切れる）
+            }
             process(socket);
         });
         connect(socket, &QTcpSocket::disconnected, this, [this, socket]() {
+            disarmIdle(socket);
             m_buffers.remove(socket);
             m_busy.remove(socket);
             m_continueSent.remove(socket);
+            m_idleTimers.remove(socket);
             socket->deleteLater();
         });
     }
 }
 
-void McpHttpServer::rejectAndClose(QTcpSocket *socket, int status, const QString &message)
+void McpHttpServer::armIdle(QTcpSocket *socket)
+{
+    QTimer *timer = m_idleTimers.value(socket, nullptr);
+    if (!timer) {
+        timer = new QTimer(socket);
+        timer->setSingleShot(true);
+        QPointer<QTcpSocket> guard(socket);
+        connect(timer, &QTimer::timeout, this, [guard]() {
+            if (guard) {
+                guard->abort();
+            }
+        });
+        m_idleTimers.insert(socket, timer);
+    }
+    timer->start(IdleTimeoutMs);
+}
+
+void McpHttpServer::disarmIdle(QTcpSocket *socket)
+{
+    if (QTimer *timer = m_idleTimers.value(socket, nullptr)) {
+        timer->stop();
+    }
+}
+
+void McpHttpServer::rejectAndClose(QTcpSocket *socket, int status, const QString &message, const QByteArray &wwwAuthenticate)
 {
     HttpReply reply;
     reply.status = status;
+    if (!wwwAuthenticate.isEmpty()) {
+        reply.headers.append({QByteArrayLiteral("WWW-Authenticate"), wwwAuthenticate});
+    }
     QJsonObject error;
     error.insert(QStringLiteral("error"), message);
     reply.body = QJsonDocument(error).toJson(QJsonDocument::Compact);
@@ -175,10 +211,27 @@ void McpHttpServer::process(QTcpSocket *socket)
             if (colon <= 0) {
                 continue;
             }
-            request.headers.insert(line.left(colon).trimmed().toLower(), line.mid(colon + 1).trimmed());
+            const QByteArray key = line.left(colon).trimmed().toLower();
+            if (request.headers.contains(key)) {
+                request.duplicateHeaders.insert(key);
+            }
+            request.headers.insert(key, line.mid(colon + 1).trimmed());
         }
         if (request.headers.contains("transfer-encoding")) {
             rejectAndClose(socket, 501, QStringLiteral("Transfer-Encoding には対応していません。Content-Length を使ってください"));
+            return;
+        }
+        // 本文を受ける前に、Host・Origin と認証を確かめる（認証できない相手の本文を、32MB まで受けない）
+        if (!hostAllowed(request)) {
+            rejectAndClose(socket, 403, QStringLiteral("この Host / Origin からは受け付けません"));
+            return;
+        }
+        if (!authorized(request)) {
+            rejectAndClose(socket, 401, QStringLiteral("認証に失敗しました。トークンファイルを読み直してください"), QByteArrayLiteral("Bearer"));
+            return;
+        }
+        if (request.duplicateHeaders.contains("content-length")) {
+            rejectAndClose(socket, 400, QStringLiteral("Content-Length が2回以上あります"));
             return;
         }
         qint64 contentLength = 0;
@@ -215,6 +268,9 @@ void McpHttpServer::process(QTcpSocket *socket)
 
 bool McpHttpServer::authorized(const HttpRequest &request) const
 {
+    if (request.duplicateHeaders.contains("authorization")) {
+        return false; // Authorization が2つあると、どちらを見るかが食い違いうる。認証しない
+    }
     const QByteArray value = request.headers.value("authorization");
     if (value.size() < 8 || value.left(7).toLower() != "bearer ") {
         return false;
@@ -288,6 +344,7 @@ void McpHttpServer::dispatch(QTcpSocket *socket, const HttpRequest &request, boo
     }
 
     m_busy.insert(socket);
+    disarmIdle(socket); // ツールの実行を待っている間は、アイドルとして切らない
     auto answered = std::make_shared<bool>(false);
     QPointer<QTcpSocket> guard(socket);
     HttpResponder responder = [this, guard, keepAlive, answered](const HttpReply &reply) {
@@ -300,6 +357,7 @@ void McpHttpServer::dispatch(QTcpSocket *socket, const HttpRequest &request, boo
         }
         writeReply(guard.data(), reply, keepAlive);
         m_busy.remove(guard.data());
+        armIdle(guard.data());
         if (!keepAlive) {
             guard->disconnectFromHost();
         } else {

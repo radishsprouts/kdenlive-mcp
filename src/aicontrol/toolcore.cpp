@@ -15,6 +15,9 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cmath>
 
 namespace AiControl {
@@ -105,7 +108,7 @@ QJsonArray ToolRegistry::toolsListJson() const
         tool.insert(QStringLiteral("description"), def.description);
         tool.insert(QStringLiteral("inputSchema"), def.inputSchema);
         QJsonObject annotations;
-        annotations.insert(QStringLiteral("readOnlyHint"), def.readOnly);
+        annotations.insert(QStringLiteral("readOnlyHint"), def.readOnly && !def.sideEffects);
         annotations.insert(QStringLiteral("openWorldHint"), false);
         tool.insert(QStringLiteral("annotations"), annotations);
         list.append(tool);
@@ -142,7 +145,8 @@ void registerAllTools(ToolRegistry &registry)
     registerPortraitTools(registry);
 }
 
-QString aiTempDir()
+namespace {
+QString tempDirPath()
 {
     QString base = qEnvironmentVariable("LOCALAPPDATA");
     if (base.isEmpty()) {
@@ -153,16 +157,38 @@ QString aiTempDir()
     return dir;
 }
 
-void cleanupAiTemp()
+/** 前に掃除した時刻（ミリ秒）。動いている間も、一時フォルダを使うついでに1時間に1回だけ古いファイルを消す（タイマーは持たない） */
+std::atomic<qint64> g_lastCleanup{0};
+constexpr qint64 CleanupIntervalMs = 60LL * 60 * 1000;
+
+void removeOldFiles(const QString &dir)
 {
     const QDateTime limit = QDateTime::currentDateTime().addDays(-1);
-    QDirIterator it(aiTempDir(), QDir::Files, QDirIterator::Subdirectories);
+    QDirIterator it(dir, QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         const QString path = it.next();
         if (QFileInfo(path).lastModified() < limit) {
             QFile::remove(path);
         }
     }
+}
+} // namespace
+
+QString aiTempDir()
+{
+    const QString dir = tempDirPath();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    qint64 last = g_lastCleanup.load();
+    if (last != 0 && now - last >= CleanupIntervalMs && g_lastCleanup.compare_exchange_strong(last, now)) {
+        removeOldFiles(dir);
+    }
+    return dir;
+}
+
+void cleanupAiTemp()
+{
+    g_lastCleanup.store(QDateTime::currentMSecsSinceEpoch());
+    removeOldFiles(tempDirPath());
 }
 
 // ---- Schema ----
@@ -203,6 +229,13 @@ QJsonObject enumStr(const QStringList &values, const QString &description)
     o.insert(QStringLiteral("enum"), a);
     return o;
 }
+QJsonObject integerRange(const QString &description, int minimum, int maximum)
+{
+    QJsonObject o = typed("integer", description);
+    o.insert(QStringLiteral("minimum"), minimum);
+    o.insert(QStringLiteral("maximum"), maximum);
+    return o;
+}
 QJsonObject array(const QJsonObject &items, const QString &description)
 {
     QJsonObject o = typed("array", description);
@@ -240,6 +273,16 @@ static double fpsOrDefault()
     return fps > 0 ? fps : 25.0;
 }
 
+/** 有限で、int の範囲に収まる値だけをフレーム数にする（llround の前に確かめる。範囲外は未定義の動きになる） */
+static bool roundToInt(double value, int &out)
+{
+    if (!std::isfinite(value) || value < double(INT_MIN) || value > double(INT_MAX)) {
+        return false;
+    }
+    out = int(std::llround(value));
+    return true;
+}
+
 TimeArg readTime(const QJsonObject &args, const QString &key)
 {
     TimeArg t;
@@ -257,8 +300,11 @@ TimeArg readTime(const QJsonObject &args, const QString &key)
             t.error = QStringLiteral("「%1」は整数（フレーム数）で指定してください").arg(frameKey);
             return t;
         }
+        if (!roundToInt(frameValue.toDouble(), t.frames)) {
+            t.error = QStringLiteral("「%1」は有限の整数（int の範囲）で指定してください").arg(frameKey);
+            return t;
+        }
         t.present = true;
-        t.frames = int(std::llround(frameValue.toDouble()));
     } else if (hasSec) {
         double seconds = 0;
         if (secValue.isDouble()) {
@@ -274,7 +320,7 @@ TimeArg readTime(const QJsonObject &args, const QString &key)
             for (int i = int(parts.size()) - 1; i >= 0; --i) {
                 bool ok = false;
                 const double v = parts.at(i).toDouble(&ok);
-                if (!ok || v < 0) {
+                if (!ok || !std::isfinite(v) || v < 0) {
                     t.error = QStringLiteral("「%1」の時刻の書式が読めません: %2").arg(key, secValue.toString());
                     return t;
                 }
@@ -285,8 +331,11 @@ TimeArg readTime(const QJsonObject &args, const QString &key)
             t.error = QStringLiteral("「%1」は秒（数値か \"00:01:02.5\" の文字列）で指定してください").arg(key);
             return t;
         }
+        if (!std::isfinite(seconds) || !roundToInt(seconds * fpsOrDefault(), t.frames)) {
+            t.error = QStringLiteral("「%1」の秒が大きすぎるか、数ではありません（有限で、フレーム数が int の範囲に収まる値にしてください）").arg(key);
+            return t;
+        }
         t.present = true;
-        t.frames = int(std::llround(seconds * fpsOrDefault()));
     }
     if (t.present && t.frames < 0) {
         t.error = QStringLiteral("「%1」は 0 以上にしてください").arg(key);
@@ -311,6 +360,20 @@ QString timecode(int frames)
     return QStringLiteral("%1:%2:%3").arg(h, 2, 10, QLatin1Char('0')).arg(m, 2, 10, QLatin1Char('0')).arg(s, 6, 'f', 3, QLatin1Char('0'));
 }
 
+bool isUnsafeNamePart(const QString &name)
+{
+    if (name.contains(QStringLiteral(".."))) {
+        return true;
+    }
+    for (const QChar c : name) {
+        if (c == QLatin1Char('/') || c == QLatin1Char('\\') || c == QLatin1Char(':') || c == QLatin1Char('*') || c == QLatin1Char('?') ||
+            c == QLatin1Char('"') || c == QLatin1Char('<') || c == QLatin1Char('>') || c == QLatin1Char('|') || c.unicode() < 0x20) {
+            return true;
+        }
+    }
+    return false;
+}
+
 QString argString(const QJsonObject &args, const QString &key)
 {
     return args.value(key).toString();
@@ -325,7 +388,55 @@ bool argBool(const QJsonObject &args, const QString &key, bool fallback)
 int argInt(const QJsonObject &args, const QString &key, int fallback)
 {
     const QJsonValue v = args.value(key);
-    return v.isDouble() ? int(std::llround(v.toDouble())) : fallback;
+    if (!v.isDouble()) {
+        return fallback;
+    }
+    // 範囲外は int の端へ収める（llround に範囲外の値を渡さない）。範囲を拒否したい引数は、schema の integerRange で呼ぶ前に BAD_ARGUMENT になる
+    const double d = v.toDouble();
+    if (!std::isfinite(d)) {
+        return fallback;
+    }
+    return int(std::llround(std::clamp(d, double(INT_MIN), double(INT_MAX))));
+}
+
+std::optional<ToolResult> validateArguments(const ToolDef &def, const QJsonObject &args)
+{
+    const QJsonObject props = def.inputSchema.value(QStringLiteral("properties")).toObject();
+    if (def.inputSchema.value(QStringLiteral("additionalProperties")).toBool(false)) {
+        return std::nullopt;
+    }
+    static const QStringList ignored = {QStringLiteral("owner"), QStringLiteral("instance")};
+    for (auto it = args.begin(); it != args.end(); ++it) {
+        const QString key = it.key();
+        if (!props.contains(key)) {
+            // 時間の引数は「名前_frame」でフレーム数でも渡せる（readTime）。名前の方がスキーマにあれば通す
+            if (key.endsWith(QLatin1String("_frame")) && props.contains(key.chopped(6))) {
+                continue;
+            }
+            if (ignored.contains(key)) {
+                continue;
+            }
+            const QStringList names = props.keys();
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("「%1」はツール %2 の引数にありません（綴りの間違いかもしれません）。使える引数: %3")
+                                                           .arg(key, def.name, names.isEmpty() ? QStringLiteral("なし") : names.join(QStringLiteral("、"))));
+        }
+        const QJsonObject prop = props.value(key).toObject();
+        if (it.value().isNull() || prop.value(QStringLiteral("type")).toString() != QLatin1String("integer")) {
+            continue;
+        }
+        const int minimum = prop.contains(QStringLiteral("minimum")) ? prop.value(QStringLiteral("minimum")).toInt(INT_MIN) : INT_MIN;
+        const int maximum = prop.contains(QStringLiteral("maximum")) ? prop.value(QStringLiteral("maximum")).toInt(INT_MAX) : INT_MAX;
+        const QString range = QStringLiteral("%1〜%2").arg(minimum).arg(maximum);
+        if (!it.value().isDouble()) {
+            return ToolResult::fail(Code::BadArgument,
+                                    QStringLiteral("「%1」は整数（%2）で指定してください。文字列・真偽値・配列は使えません").arg(key, range));
+        }
+        const double d = it.value().toDouble();
+        if (!std::isfinite(d) || d < double(minimum) || d > double(maximum)) {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("「%1」は整数（%2）で指定してください。今の値は範囲の外です").arg(key, range));
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace AiControl

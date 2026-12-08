@@ -219,6 +219,17 @@ export async function workTts(ctx) {
   record('undo でクリップ・トラック・字幕が元に戻る (立ち絵つき)', undone2.clips === base2.clips && undone2.tracks === base2.tracks && undone2.subs === base2.subs,
     `クリップ ${base2.clips}→${undone2.clips} トラック ${base2.tracks}→${undone2.tracks} 字幕 ${base2.subs}→${undone2.subs}`);
 
+  // ---- D: 話していない側を暗くする明るさのキーフレームは、最初も含めて全部離散（|=） ----
+  const dimScript = await expectOk('tts_script (dim_inactive: 話していない側を暗くする)', 'tts_script', { lines: dialog, portraits: true, dim_inactive: true }, (d) =>
+    d.portrait?.portraits?.length === 2 ? null : JSON.stringify(d).slice(0, 300));
+  for (const p of dimScript.data.portrait?.portraits ?? []) {
+    const eff = (await call('effect_list', { clip_id: p.base_clip_id })).data.effects ?? [];
+    const bright = eff.find((e) => e.effect_id === 'brightness');
+    const lv = bright ? (await call('effect_keyframes', { clip_id: p.base_clip_id, index: bright.index, param: 'level', action: 'list' })).data.keyframes ?? [] : [];
+    record(`${p.character}: 明るさのキーフレームは全部離散（|=）`, lv.length >= 2 && lv.every((k) => k.interpolation === 'discrete'), JSON.stringify(lv).slice(0, 300));
+  }
+  await expectOk('undo (dim_inactive の台本)', 'undo', {}, null);
+
   // ---- 失敗した時は何も残さない ----
   await expectError('tts_script (立ち絵が無い話者で portraits は NOT_FOUND)', 'tts_script', { lines: [{ text: 'こんにちは', speaker: 'ずんだもん' }, { text: 'やあ', speaker: '春日部つむぎ' }], portraits: true }, 'NOT_FOUND');
   const after3 = await snapshot();

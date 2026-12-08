@@ -23,6 +23,8 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QPointer>
+#include <QProgressDialog>
 #include <QTimer>
 #include <QUndoStack>
 #include <QUrl>
@@ -92,21 +94,53 @@ QJsonObject undoJson()
     return u;
 }
 
+/** フレームの描画作業が動いている間は、プロジェクトを開き直さない（描画中の producer が使うプロファイルが壊れるため）。待って呼び直す */
+std::optional<ToolResult> checkNoFrameJob()
+{
+    if (!frameJobsRunning()) {
+        return std::nullopt;
+    }
+    QJsonObject extra;
+    extra.insert(QStringLiteral("retry_after_seconds"), 2);
+    return ToolResult::fail(
+        Code::Busy,
+        QStringLiteral("frame_preview・contact_sheet がフレームを描いている最中です。終わるまで 2 秒ほど待ってから同じ呼び出しをやり直してください"), extra);
+}
+
+/**
+ * force で落とした「変更済み」の印の記録。開く・作る・終了が失敗・取り消しで終わった時に restore() で戻す
+ * （戻さないと、その後の force 無しの app_quit・project_new が未保存の変更を黙って捨てる）
+ */
+struct ForcedDrop
+{
+    QPointer<KdenliveDoc> doc;
+    bool dropped{false};
+    /** 今も同じプロジェクトが開いていれば、変更済みの印を戻す */
+    void restore()
+    {
+        if (dropped && doc && pCore && pCore->projectManager() && pCore->projectManager()->current() == doc.data()) {
+            doc->setModified(true);
+        }
+        dropped = false;
+    }
+};
+
 /** プロジェクトの未保存を確かめ、force なら変更済みの印を外す（閉じる時に確認のダイアログを出させないため）。守れない時は失敗を返す */
-std::optional<ToolResult> guardUnsaved(const QJsonObject &args, const QString &what)
+std::optional<ToolResult> guardUnsaved(const QJsonObject &args, const QString &what, ForcedDrop &drop)
 {
     KdenliveDoc *doc = pCore->projectManager()->current();
     if (doc && doc->isModified()) {
         if (!argBool(args, QStringLiteral("force"), false)) {
             QJsonObject extra;
             extra.insert(QStringLiteral("project"), projectJson());
-            return ToolResult::fail(
-                Code::Unsaved,
-                QStringLiteral(
-                    "今のプロジェクト（%1）に未保存の変更があるため、%2できません。project_save で保存するか、捨ててよいなら force: true を付けてください")
-                    .arg(doc->projectName(), what),
-                extra);
+            return ToolResult::fail(Code::Unsaved,
+                                    QStringLiteral("今のプロジェクト（%1）に未保存の変更があるため、%2ことはできません。project_save "
+                                                   "で保存するか、捨ててよいなら force: true を付けてください")
+                                        .arg(doc->projectName(), what),
+                                    extra);
         }
+        drop.doc = doc;
+        drop.dropped = true;
         doc->setModified(false);
     }
     return std::nullopt;
@@ -226,7 +260,14 @@ ToolResult toolProjectNew(const QJsonObject &args)
     ProjectManager *manager = pCore->projectManager();
     KdenliveDoc *previous = manager->current();
     const QUuid previousUuid = previous ? previous->uuid() : QUuid();
-    if (auto problem = guardUnsaved(args, QStringLiteral("新しいプロジェクトを作"))) {
+    if (auto busy = checkNoFrameJob()) {
+        return *busy;
+    }
+    if (!waitTasksIdle(60000)) {
+        return ToolResult::fail(Code::Busy, QStringLiteral("素材の読み込みがまだ終わっていません。少し待ってから、もう一度呼んでください"));
+    }
+    ForcedDrop drop;
+    if (auto problem = guardUnsaved(args, QStringLiteral("新しいプロジェクトを作る"), drop)) {
         return *problem;
     }
 
@@ -245,6 +286,7 @@ ToolResult toolProjectNew(const QJsonObject &args)
 
     KdenliveDoc *created = manager->current();
     if (!created || created->uuid() == previousUuid) {
+        drop.restore();
         return ToolResult::fail(Code::Failed, QStringLiteral("新しいプロジェクトを作れませんでした（実行中の処理があると、今のプロジェクトを閉じられません）"));
     }
     return ToolResult::ok(projectJson(), QStringLiteral("新しいプロジェクトを作りました"));
@@ -268,10 +310,21 @@ void toolProjectOpen(const QJsonObject &args, ToolReply reply)
         reply(ToolResult::fail(Code::NotFound, QStringLiteral("ファイルがありません: %1").arg(path)));
         return;
     }
-    if (auto problem = guardUnsaved(args, QStringLiteral("別のプロジェクトを開"))) {
+    if (auto busy = checkNoFrameJob()) {
+        reply(*busy);
+        return;
+    }
+    if (!waitTasksIdle(60000)) {
+        reply(ToolResult::fail(Code::Busy, QStringLiteral("素材の読み込みがまだ終わっていません。少し待ってから、もう一度呼んでください")));
+        return;
+    }
+    auto drop = std::make_shared<ForcedDrop>();
+    if (auto problem = guardUnsaved(args, QStringLiteral("別のプロジェクトを開く"), *drop)) {
         reply(*problem);
         return;
     }
+    KdenliveDoc *previous = pCore->projectManager()->current();
+    const QUuid previousUuid = previous ? previous->uuid() : QUuid();
 
     auto replied = std::make_shared<bool>(false);
     ToolReply once = [replied, reply](const ToolResult &result) {
@@ -282,12 +335,17 @@ void toolProjectOpen(const QJsonObject &args, ToolReply reply)
         reply(result);
     };
     // 開く処理は、自動保存の復旧の確認などでダイアログを出しうる。次のイベントで始め、開き終わるまで見張る
-    QTimer::singleShot(0, qApp, [path]() { pCore->projectManager()->openFile(QUrl::fromLocalFile(path)); });
+    auto returned = std::make_shared<bool>(false);
+    QTimer::singleShot(0, qApp, [path, returned]() {
+        pCore->projectManager()->openFile(QUrl::fromLocalFile(path));
+        *returned = true;
+    });
     auto clock = std::make_shared<QElapsedTimer>();
     clock->start();
+    auto finished = std::make_shared<bool>(false);
     QTimer *timer = new QTimer(qApp);
-    QObject::connect(timer, &QTimer::timeout, qApp, [timer, clock, once, replied, path]() {
-        if (*replied) {
+    QObject::connect(timer, &QTimer::timeout, qApp, [timer, clock, once, finished, returned, drop, previousUuid, path]() {
+        if (*finished) {
             timer->stop();
             timer->deleteLater();
             return;
@@ -295,10 +353,23 @@ void toolProjectOpen(const QJsonObject &args, ToolReply reply)
         KdenliveDoc *doc = pCore->projectManager()->current();
         const bool opened = doc && !doc->loading && QDir::cleanPath(doc->url().toLocalFile()) == path && pCore->projectManager()->getTimeline();
         if (opened) {
+            drop->dropped = false;
+            *finished = true;
             once(ToolResult::ok(projectJson(), QStringLiteral("プロジェクトを開きました")));
-        } else if (clock->elapsed() > 300 && QApplication::activeModalWidget()) {
+        } else if (*returned && !(doc && doc->loading) && ((!doc && previousUuid.isNull()) || (doc && doc->uuid() == previousUuid))) {
+            // 開く処理が戻ったのに、前のプロジェクトのまま（ダイアログでキャンセルされた・読めなかった）。force で落とした変更済みの印を戻す
+            drop->restore();
+            *finished = true;
+            once(ToolResult::fail(
+                Code::Failed,
+                QStringLiteral(
+                    "プロジェクトを開けませんでした（途中のダイアログでキャンセルされたか、ファイルを読めませんでした）。元のプロジェクトのままです")));
+        } else if (clock->elapsed() > 300 && QApplication::activeModalWidget() && !qobject_cast<QProgressDialog *>(QApplication::activeModalWidget())) {
+            // 開いた後もダイアログの結果を見張るので、finished にはしない（キャンセルされたら上の分岐で印を戻す）
             once(dialogOpenResult());
         } else if (clock->elapsed() > 120000) {
+            drop->restore();
+            *finished = true;
             once(ToolResult::fail(Code::NotReady,
                                   QStringLiteral("プロジェクトを開き終わりませんでした（2分待ちました）。kdenlive_status で状態を確かめてください")));
         }
@@ -330,6 +401,13 @@ ToolResult toolProjectSave(const QJsonObject &args)
         if (!path.endsWith(QLatin1String(".kdenlive"), Qt::CaseInsensitive)) {
             path += QStringLiteral(".kdenlive");
         }
+        // 今開いているプロジェクト自身への保存は上書きではない。それ以外で既にあるファイルは、overwrite: true が無ければ拒否する
+        const bool sameAsCurrent = doc && !doc->url().isEmpty() && QFileInfo(doc->url().toLocalFile()) == QFileInfo(path);
+        if (QFileInfo::exists(path) && !sameAsCurrent && !argBool(args, QStringLiteral("overwrite"), false)) {
+            return ToolResult::fail(
+                Code::Failed,
+                QStringLiteral("保存先に別のファイルが既にあります: %1。上書きしてよい時だけ overwrite: true を付けるか、別の名前にしてください").arg(path));
+        }
         if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
             return ToolResult::fail(Code::Failed, QStringLiteral("保存先のフォルダを作れません: %1").arg(QFileInfo(path).absolutePath()));
         }
@@ -346,32 +424,58 @@ ToolResult toolProjectSave(const QJsonObject &args)
 void toolAppQuit(const QJsonObject &args, ToolReply reply)
 {
     const bool force = argBool(args, QStringLiteral("force"), false);
-    if (renderJobsRunning() && !force) {
-        reply(ToolResult::fail(
-            Code::Failed,
-            QStringLiteral(
-                "書き出しが実行中のため、終了しません。render_wait で終わるのを待つか、render_abort で止めてください（捨ててよい時だけ force: true）")));
-        return;
-    }
-    KdenliveDoc *doc = (pCore && pCore->projectManager()) ? pCore->projectManager()->current() : nullptr;
-    if (doc && doc->isModified()) {
-        if (!force) {
-            QJsonObject extra;
-            extra.insert(QStringLiteral("project"), projectJson());
-            reply(ToolResult::fail(
-                Code::Unsaved, QStringLiteral("未保存の変更があるため、終了しません。project_save で保存するか、捨ててよいなら force: true を付けてください"),
-                extra));
+    if (!force) {
+        // 動いているジョブがあれば終了しない（render と同じ。捨ててよい時だけ force）
+        QStringList running;
+        if (renderJobsRunning()) {
+            running << QStringLiteral("書き出し（render_wait で待つか render_abort で止める）");
+        }
+        if (analysisJobsRunning()) {
+            running << QStringLiteral("解析・文字起こし（analysis_wait で待つか analysis_abort で止める）");
+        }
+        if (ttsJobsRunning()) {
+            running << QStringLiteral("VOICEVOX の読み上げ（tts_wait で待つ）");
+        }
+        if (mediaJobsRunning()) {
+            running << QStringLiteral("素材のジョブ（プロキシ・変換・切り出しなど。media_job_wait で待つ）");
+        }
+        if (frameJobsRunning()) {
+            running << QStringLiteral("フレームの描画（数秒で終わる）");
+        }
+        if (!running.isEmpty()) {
+            reply(ToolResult::fail(Code::Failed,
+                                   QStringLiteral("実行中のジョブがあるため、終了しません: %1。終わるのを待つか止めてください（捨ててよい時だけ force: true）")
+                                       .arg(running.join(QStringLiteral("、")))));
             return;
         }
-        doc->setModified(false);
+    }
+    KdenliveDoc *doc = (pCore && pCore->projectManager()) ? pCore->projectManager()->current() : nullptr;
+    if (doc && doc->isModified() && !force) {
+        QJsonObject extra;
+        extra.insert(QStringLiteral("project"), projectJson());
+        reply(ToolResult::fail(Code::Unsaved,
+                               QStringLiteral("未保存の変更があるため、終了しません。project_save で保存するか、捨ててよいなら force: true を付けてください"),
+                               extra));
+        return;
     }
     QJsonObject data;
     data.insert(QStringLiteral("quitting"), true);
     reply(ToolResult::ok(data, QStringLiteral("Kdenlive を終了します")));
-    // 応答を送ってから終了する
-    QTimer::singleShot(300, qApp, [force]() {
+    // 応答を送ってから終了する。force の「変更済み」の印は、閉じる直前まで落とさない（閉じられなかった時は戻す）
+    QPointer<KdenliveDoc> quitDoc(doc);
+    QTimer::singleShot(300, qApp, [force, quitDoc]() {
+        ForcedDrop drop;
+        if (force && quitDoc && quitDoc->isModified()) {
+            drop.doc = quitDoc;
+            drop.dropped = true;
+            quitDoc->setModified(false);
+        }
+        // 読み込み中のジョブは画面のスレッドの応答を待つので、閉じる前に終わらせる（待たずに閉じると固まる）
+        waitTasksIdle(10000);
         if (pCore && pCore->window()) {
-            pCore->window()->close();
+            if (!pCore->window()->close()) {
+                drop.restore();
+            }
         } else {
             QCoreApplication::quit();
         }
@@ -560,8 +664,10 @@ void registerProjectTools(ToolRegistry &registry)
         d.name = QStringLiteral("project_save");
         d.description =
             QStringLiteral("プロジェクトを保存する。path "
-                           "を指定すると、そこへ名前を付けて保存する（既存のファイルは上書き。フォルダは作る）。省略すると今の保存先へ上書きする。");
-        d.inputSchema = object({{QStringLiteral("path"), str(QStringLiteral("保存先の絶対パス（.kdenlive）。省略で今の保存先"))}});
+                           "を指定すると、そこへ名前を付けて保存する（フォルダは作る。別のファイルが既にあれば、overwrite: true が無い限り拒否する）。"
+                           "省略すると今の保存先へ上書きする。");
+        d.inputSchema = object({{QStringLiteral("path"), str(QStringLiteral("保存先の絶対パス（.kdenlive）。省略で今の保存先"))},
+                                {QStringLiteral("overwrite"), boolean(QStringLiteral("path に別のファイルが既にある時、上書きしてよいか。省略は false"))}});
         d.mayOpenDialog = true;
         d.sync = toolProjectSave;
         registry.add(d);

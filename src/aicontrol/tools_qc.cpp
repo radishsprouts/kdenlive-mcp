@@ -495,6 +495,7 @@ void registerQcTools(ToolRegistry &registry)
                             {QStringLiteral("silence_threshold_db"), num(QStringLiteral("無音とみなす音量（dB）。省略は -50"))},
                             {QStringLiteral("silence_min_duration"), num(QStringLiteral("無音として数える最短の長さ（秒）。省略は 1"))}});
     d.readOnly = true;
+    d.sideEffects = true;
     d.needsProject = false;
     d.async = toolQcCheck;
     registry.add(std::move(d));

@@ -553,11 +553,11 @@ ToolResult buildPortraits(const QList<PlacedLine> &lines, const QMap<QString, QS
                     levels.insert(s.second, dimText);
                 }
             }
+            // 全部のキーを離散（「|=」。次のキーまで値を保つ）にする。最初のキーだけ線形（「=」）だと、
+            // 最初のキー（暗い）から最初の話し始め（明るい）までが線形に補間されて、話していない間にだんだん明るくなる
             QStringList parts;
-            bool first = true;
             for (auto it = levels.constBegin(); it != levels.constEnd(); ++it) {
-                parts << QStringLiteral("%1%2=%3").arg(baseIn + it.key() - start).arg(first ? QString() : QStringLiteral("|"), it.value());
-                first = false;
+                parts << QStringLiteral("%1|=%2").arg(baseIn + it.key() - start).arg(it.value());
             }
             auto effect = appendEffect(tl->getClipEffectStackModel(baseClip), QStringLiteral("brightness"));
             if (!effect || !setParam(effect, QStringLiteral("level"), parts.join(QLatin1Char(';')))) {

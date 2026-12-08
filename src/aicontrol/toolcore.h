@@ -10,6 +10,7 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <climits>
 #include <functional>
 #include <optional>
 
@@ -24,6 +25,8 @@ namespace AiControl {
 namespace Code {
 inline const QString NoProject = QStringLiteral("NO_PROJECT");
 inline const QString DialogOpen = QStringLiteral("DIALOG_OPEN");
+/** 読み込み中など、待てば終わる状態。少し待って同じ呼び出しをやり直す（利用者の操作は要らない） */
+inline const QString Busy = QStringLiteral("BUSY");
 inline const QString NotFound = QStringLiteral("NOT_FOUND");
 inline const QString Failed = QStringLiteral("FAILED");
 inline const QString NotReady = QStringLiteral("NOT_READY");
@@ -54,8 +57,11 @@ struct ToolDef
     QString name;
     QString description;
     QJsonObject inputSchema;
-    /** 読むだけ。ダイアログが開いていても答え、undo のマクロで包まない */
+    /** 読むだけ（GUI の状態とプロジェクトを変えない）。ダイアログが開いていても答え、undo のマクロで包まない。MCP の readOnlyHint
+     * はこれだけでは決まらない（sideEffects 参照） */
     bool readOnly{false};
+    /** ファイルを書く・ジョブを始める／止める・外部プロセスを起こすなど、環境を変える。readOnly でも MCP の readOnlyHint は false になる */
+    bool sideEffects{false};
     /** 読むだけだが、アプリ内部の状態を一時的に触る（フレームの描画など）。ダイアログが開いている間は DIALOG_OPEN にする */
     bool blockedByDialog{false};
     /** プロジェクトが開かれていないと NO_PROJECT を返す */
@@ -121,6 +127,8 @@ namespace Schema {
 QJsonObject str(const QString &description);
 QJsonObject num(const QString &description);
 QJsonObject integer(const QString &description);
+/** 範囲つきの整数。範囲の外は、ツールを呼ぶ前に BAD_ARGUMENT にする（validateArguments） */
+QJsonObject integerRange(const QString &description, int minimum, int maximum = INT_MAX);
 QJsonObject boolean(const QString &description);
 QJsonObject enumStr(const QStringList &values, const QString &description);
 QJsonObject array(const QJsonObject &items, const QString &description);
@@ -144,6 +152,17 @@ void putTime(QJsonObject &object, const QString &key, int frames);
 /** 「秒」の文字列表記（00:00:01.500） */
 QString timecode(int frames);
 
+/**
+ * 引数を、ツールの inputSchema に照らして確かめる（ツールを呼ぶ前に、dispatcher と batch が呼ぶ）。
+ * ・schema に無い名前の引数（綴り違い）は BAD_ARGUMENT（owner・instance は中継サーバーが付けうるので許す）
+ * ・integer の引数は、有限の整数値で、int の範囲と schema の minimum / maximum の内側であること（"abc"・1e30・nan は BAD_ARGUMENT）
+ * 問題が無ければ nullopt
+ */
+std::optional<ToolResult> validateArguments(const ToolDef &def, const QJsonObject &args);
+
+/** ファイル名の一部に使うと、別のフォルダへ出る・ファイル名として使えない文字（区切り・..・Windows で使えない文字・制御文字）が入っているか */
+bool isUnsafeNamePart(const QString &name);
+
 /** 文字列の引数。無ければ空 */
 QString argString(const QJsonObject &args, const QString &key);
 bool argBool(const QJsonObject &args, const QString &key, bool fallback = false);
@@ -165,11 +184,22 @@ ServerInfo &serverInfo();
 
 /** 一時ファイルの置き場所（%LOCALAPPDATA%\kdenlive-ai-control\tmp）。無ければ作る */
 QString aiTempDir();
-/** 一時フォルダの1日より古いファイルを消す（起動のたびに1回） */
+/** 一時フォルダの1日より古いファイルを消す（起動の時に1回。動いている間も aiTempDir() が1時間に1回消す） */
 void cleanupAiTemp();
 
 /** 書き出しが走っているか（app_quit が終了を止めるのに使う） */
 bool renderJobsRunning();
+/** フレームの描画作業（frame_preview・contact_sheet 等）が動いているか。動いている間は、プロジェクトを開き直す操作を断る */
+bool frameJobsRunning();
+/** 解析・文字起こし（analyze_* / transcribe）が動いているか */
+bool analysisJobsRunning();
+/** VOICEVOX の読み上げ（tts_script・tts_synthesize）が動いているか */
+bool ttsJobsRunning();
+/** 素材のジョブ（プロキシ・変換・切り出し・手ぶれ補正・波形など）が動いているか */
+bool mediaJobsRunning();
+/** 素材の読み込みなどのジョブが終わるまでイベントを回して待つ。ms 以内に終わらなければ
+ * false。プロジェクトを閉じる前に呼ぶ（読み込み中のジョブは画面のスレッドの応答を待つので、待たずに閉じると固まる） */
+bool waitTasksIdle(int ms);
 /** 書き出しの job_id から出力先のパスを返す。無ければ空 */
 QString renderJobOutput(const QString &jobId);
 

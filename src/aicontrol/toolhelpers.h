@@ -19,6 +19,7 @@
 #include "timeline2/model/trackmodel.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <unordered_set>
 #include <vector>
@@ -115,7 +116,12 @@ inline bool signedFrames(const QJsonObject &args, const QString &key, int &frame
             fail = ToolResult::fail(Code::BadArgument, QStringLiteral("「%1」は整数（フレーム数）で指定してください").arg(frameKey));
             return false;
         }
-        frames = int(std::llround(args.value(frameKey).toDouble()));
+        const double value = args.value(frameKey).toDouble();
+        if (!std::isfinite(value) || value < double(INT_MIN) || value > double(INT_MAX)) {
+            fail = ToolResult::fail(Code::BadArgument, QStringLiteral("「%1」は有限の整数（int の範囲）で指定してください").arg(frameKey));
+            return false;
+        }
+        frames = int(std::llround(value));
         present = true;
     } else if (hasSec) {
         if (!args.value(key).isDouble()) {
@@ -123,7 +129,12 @@ inline bool signedFrames(const QJsonObject &args, const QString &key, int &frame
             return false;
         }
         const double fps = pCore->getCurrentFps() > 0 ? pCore->getCurrentFps() : 25.0;
-        frames = int(std::llround(args.value(key).toDouble() * fps));
+        const double value = args.value(key).toDouble() * fps;
+        if (!std::isfinite(value) || value < double(INT_MIN) || value > double(INT_MAX)) {
+            fail = ToolResult::fail(Code::BadArgument, QStringLiteral("「%1」は有限で、フレーム数が int の範囲に収まる秒で指定してください").arg(key));
+            return false;
+        }
+        frames = int(std::llround(value));
         present = true;
     }
     return true;

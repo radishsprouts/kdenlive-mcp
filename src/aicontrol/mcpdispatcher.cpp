@@ -58,6 +58,7 @@ const QString Instructions = QStringLiteral(
     "起動中の Kdenlive を直接操作する窓口です。編集の前に timeline_state で今の状態を読み直してください（利用者が手作業で変えている場合があります）。"
     "時刻の引数は、秒（例: start）かフレーム（例: start_frame）のどちらかで指定します。"
     "1回の編集ツールの呼び出しは undo 1回になり、履歴の題名は「AI: 」で始まります。"
+    "BUSY が返った時は、プロジェクトの読み込み中です。利用者の操作は要らないので、2 秒ほど待って同じ呼び出しをやり直してください。"
     "DIALOG_OPEN が返った時は、Kdenlive でダイアログが開いています。利用者に閉じてもらってください。");
 } // namespace
 
@@ -72,6 +73,7 @@ void McpDispatcher::handle(const HttpRequest &request, HttpResponder respond)
     const QByteArray sessionHeader = request.headers.value("mcp-session-id");
     if (request.method == "DELETE") {
         m_sessions.remove(sessionHeader);
+        m_sessionOrder.removeAll(sessionHeader);
         HttpReply reply;
         reply.status = 200;
         respond(reply);
@@ -117,11 +119,13 @@ void McpDispatcher::handle(const HttpRequest &request, HttpResponder respond)
         result.insert(QStringLiteral("serverInfo"), serverInfoObject);
         result.insert(QStringLiteral("instructions"), Instructions);
 
-        if (m_sessions.size() >= MaxSessions) {
-            m_sessions.clear();
+        // 上限に達したら、全部消さずに一番古いものから消す（使っている相手のセッションを巻き込まない）
+        while (m_sessionOrder.size() >= MaxSessions) {
+            m_sessions.remove(m_sessionOrder.takeFirst());
         }
         const QByteArray sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces).toUtf8();
         m_sessions.insert(sessionId);
+        m_sessionOrder.append(sessionId);
         HttpReply reply = jsonReply(rpcResult(id, result));
         reply.headers.append({QByteArrayLiteral("Mcp-Session-Id"), sessionId});
         respond(reply);
@@ -166,6 +170,10 @@ void McpDispatcher::handleToolCall(const QJsonValue &id, const QJsonObject &para
         return;
     }
     const QJsonObject args = params.value(QStringLiteral("arguments")).toObject();
+    if (auto problem = validateArguments(*def, args)) {
+        respond(jsonReply(rpcResult(id, problem->toMcp())));
+        return;
+    }
     submit(def, args, [respond, id](const ToolResult &result) { respond(jsonReply(rpcResult(id, result.toMcp()))); });
 }
 
@@ -178,7 +186,9 @@ void McpDispatcher::submit(const ToolDef *def, const QJsonObject &args, ToolRepl
             return;
         }
     }
-    if (!def->readOnly) {
+    // 編集ツールの実行中（waitTasksIdle のような入れ子のイベントループの最中を含む）は、アプリ内部の状態を触るツールを割り込ませずに順番を待たせる。
+    // blockedByDialog でない読み取り専用のツールは、状態を変えないので割り込んでよい
+    if (!def->readOnly || def->blockedByDialog) {
         if (m_busy) {
             m_queue.enqueue({def, args, std::move(reply)});
             return;

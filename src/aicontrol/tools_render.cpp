@@ -30,6 +30,7 @@
 #include <QHash>
 #include <QPointer>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
@@ -279,6 +280,49 @@ bool buildParams(const QString &presetName, const QString &encoder, const QStrin
     return true;
 }
 
+/**
+ * 書き出しが最終的に書くファイル（per_guide の「-ガイド名」・stems の「_A1-トラック名」・画像の連番を含む全部）を調べる。
+ * existing へ、既にあるファイル（連番はパターンに合う既存のファイル）を、outside へ、output のフォルダの外へ出るファイルを入れる
+ */
+void checkOutputFiles(const std::vector<RenderRequest::RenderJob> &jobs, const QString &outputDir, QStringList &existing, QStringList &outside)
+{
+    const QString baseDir = QDir::cleanPath(outputDir);
+    QStringList seen;
+    for (const auto &job : jobs) {
+        const QString file = QDir::fromNativeSeparators(job.outputFile);
+        if (seen.contains(file, Qt::CaseInsensitive)) {
+            continue; // 2 パスの 1 パス目と 2 パス目は、最終の名前が同じ
+        }
+        seen << file;
+        const QFileInfo info(file);
+        const QString dir = QDir::cleanPath(info.absolutePath());
+        if (QString::compare(dir, baseDir, Qt::CaseInsensitive) != 0) {
+            outside << file;
+            continue;
+        }
+        static const QRegularExpression counter(QStringLiteral("%[0-9]*d"));
+        const QString name = info.fileName();
+        if (name.contains(counter)) {
+            // 画像の連番。「%05d」を数字に読み替えたパターンに合う既存のファイルがあるか
+            QStringList pieces = name.split(counter);
+            for (QString &piece : pieces) {
+                piece = QRegularExpression::escape(piece);
+            }
+            const QRegularExpression pattern(QLatin1Char('^') + pieces.join(QStringLiteral("[0-9]+")) + QLatin1Char('$'),
+                                             QRegularExpression::CaseInsensitiveOption);
+            const QStringList entries = QDir(dir).entryList(QDir::Files);
+            for (const QString &entry : entries) {
+                if (pattern.match(entry).hasMatch()) {
+                    existing << QDir(dir).absoluteFilePath(entry);
+                    break; // 1つあれば拒否の理由として十分
+                }
+            }
+        } else if (info.exists()) {
+            existing << file;
+        }
+    }
+}
+
 // ---- 書き出しのプロセス ----
 
 /** job のキューの今の番（job->index）を kdenlive_render で始める */
@@ -321,6 +365,9 @@ void startSubJob(const std::shared_ptr<RenderJobState> &job)
     QObject::connect(proc, &QProcess::errorOccurred, qApp, [job, proc, rendererPath, idx](QProcess::ProcessError e) {
         if (e == QProcess::FailedToStart) {
             subJobFinished(job, idx, QStringLiteral("failed"), QStringLiteral("kdenlive_render を起動できませんでした: %1").arg(rendererPath));
+            if (job->process == proc) {
+                job->process.clear(); // deleteLater の後に、消える途中のプロセスを指したままにしない
+            }
             proc->deleteLater();
         }
     });
@@ -335,6 +382,9 @@ void startSubJob(const std::shared_ptr<RenderJobState> &job)
                        : QStringLiteral("kdenlive_render が結果を返さずに終了しました（終了コード %1）。ログ: %2.log").arg(exitCode).arg(job->output));
             }
         });
+        if (job->process == proc) {
+            job->process.clear();
+        }
         proc->deleteLater();
     });
     proc->start();
@@ -528,11 +578,36 @@ ToolResult toolRender(const QJsonObject &args)
         if (!guides || guides->getAllMarkers().isEmpty()) {
             return ToolResult::fail(Code::BadArgument, QStringLiteral("per_guide にはガイドが要ります。marker_add（bin_id を省略）でガイドを置いてください"));
         }
-        request.setGuideParams(guides, true, hasKey(args, QStringLiteral("guide_category")) ? argInt(args, QStringLiteral("guide_category"), -1) : -1);
+        const int guideCategory = hasKey(args, QStringLiteral("guide_category")) ? argInt(args, QStringLiteral("guide_category"), -1) : -1;
+        // ガイド名はファイル名の「-ガイド名」になる。区切り文字や .. が入っていると別のフォルダへ出てしまうので書き出さない
+        for (const CommentedTime &guide : guides->getAllMarkers(guideCategory)) {
+            if (isUnsafeNamePart(guide.comment())) {
+                return ToolResult::fail(Code::BadArgument, QStringLiteral("ガイド名「%1」に、ファイル名に使えない文字（/ \\ : * ? \" < > | や "
+                                                                          "..）が入っています。marker_edit で名前を直してから、もう一度書き出してください")
+                                                               .arg(guide.comment()));
+            }
+        }
+        request.setGuideParams(guides, true, guideCategory);
     }
     const std::vector<RenderRequest::RenderJob> renderJobs = request.process();
     if (!request.errorMessages().isEmpty() || renderJobs.empty()) {
         return ToolResult::fail(Code::Failed, QStringLiteral("書き出しの準備で失敗しました: %1").arg(request.errorMessages().join(QStringLiteral(" / "))));
+    }
+
+    // 付随して書かれるファイル（per_guide・stems・画像の連番）も含めて、書き出し先を確かめる
+    QStringList existingFiles;
+    QStringList outsideFiles;
+    checkOutputFiles(renderJobs, dir, existingFiles, outsideFiles);
+    if (!outsideFiles.isEmpty()) {
+        return ToolResult::fail(
+            Code::BadArgument,
+            QStringLiteral("書き出しのファイルが output のフォルダの外へ出る名前になります: %1。ガイド名・トラック名から区切り文字や .. を除いてください")
+                .arg(outsideFiles.join(QStringLiteral("、"))));
+    }
+    if (!existingFiles.isEmpty() && !argBool(args, QStringLiteral("overwrite"), false)) {
+        return ToolResult::fail(
+            Code::Failed, QStringLiteral("書き出しで書くファイルが既にあります: %1。上書きしてよい時だけ overwrite: true を付けるか、別の名前にしてください")
+                              .arg(existingFiles.join(QStringLiteral("、"))));
     }
 
     auto job = std::make_shared<RenderJobState>();
@@ -599,8 +674,10 @@ ToolResult toolRenderAbort(const QJsonObject &args)
     // 中止の通知が来ない時のために、少し待ってからプロセスを止める
     QTimer::singleShot(5000, qApp, [job]() {
         if (job->running()) {
-            if (job->process) {
-                job->process->kill();
+            // QPointer は deleteLater 済みで、まだ消えていないプロセスを指すことがある。動いている時だけ止める
+            QProcess *proc = job->process.data();
+            if (proc && proc->state() != QProcess::NotRunning) {
+                proc->kill();
             }
             finishJob(job, QStringLiteral("aborted"), QString());
         }
@@ -693,6 +770,7 @@ void registerRenderTools(ToolRegistry &registry)
         d.description = QStringLiteral("実行中の書き出しを中止する（本体の「中止」と同じ。書きかけのファイルが残ることがある）");
         d.inputSchema = object({{QStringLiteral("job_id"), str(QStringLiteral("render が返した job_id"))}}, {QStringLiteral("job_id")});
         d.readOnly = true;
+        d.sideEffects = true;
         d.needsProject = false;
         d.sync = toolRenderAbort;
         registry.add(std::move(d));

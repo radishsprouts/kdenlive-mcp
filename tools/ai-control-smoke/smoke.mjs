@@ -265,6 +265,8 @@ async function main() {
     'marker_list', 'marker_add', 'marker_edit', 'marker_remove', 'marker_import', 'marker_export', 'monitor_zone', 'frame_export', 'render_preset_save',
     // 読み上げと立ち絵
     'tts_speakers', 'tts_synthesize', 'tts_script', 'tts_wait', 'portrait_register',
+    // 境界と拒否
+    'monitor_overlay', 'theme_set',
   ];
   {
     const r = await rpc('tools/list', {}, { token });
@@ -988,6 +990,7 @@ async function main() {
   await expectError('audio_duck (検査で失敗したら履歴は増えない)', 'audio_duck', { clip_id: bgmClipId, speech: [{ start: 1, end: 2 }], duck_db: 6 }, 'BAD_ARGUMENT');
   record('audio_duck が失敗しても履歴は増えない', (await histCount()) === histEnd, `前=${histEnd} 後=${await histCount()}`);
   await work6b({ workDir, histCount });
+  await workFixes({ workDir, tokenValue: token });
   await workTts({ call, expectOk, expectError, record, workDir, ffmpeg, keep, ttsMode: '' });
   await expectOk('project_save (追加のツールのプロジェクトを保存)', 'project_save', { path: join(saveDir, 'smoke-w6.kdenlive') }, null);
 
@@ -1443,4 +1446,102 @@ async function work6b({ workDir, histCount }) {
     d.profile?.width === 1920 && d.profile?.height === 1080 && d.reloaded === false ? null : JSON.stringify(d).slice(0, 300));
   await expectOk('project_set_profile (元の 1280x720 へ)', 'project_set_profile', { width: 1280, height: 720, fps: 30 }, null);
   await expectError('project_set_profile (存在しない組み合わせ)', 'project_set_profile', { width: 7, height: 7, fps: 7 });
+}
+
+/** 境界の値・拒否・文言の試験 */
+async function workFixes({ workDir, tokenValue }) {
+  console.log('\n--- 境界と拒否 ---');
+  const dir = join(workDir, 'fixes');
+  mkdirSync(dir, { recursive: true });
+
+  // B: project_new の UNSAVED の文言
+  await expectOk('project_new (直しの試験用)', 'project_new', { width: 1280, height: 720, fps: 30, force: true }, null);
+  await expectOk('track_add (変更を作る)', 'track_add', { type: 'video' }, null);
+  const fxColor = await expectOk('media_add_color (直しの試験用)', 'media_add_color', { color: '#208040', duration: 3, name: 'fix-color' }, (d) => (d.bin_id ? null : 'bin_id が無い'));
+  const fxTracks = (await call('track_list', {})).data.tracks ?? [];
+  await expectOk('timeline_insert (直しの試験用)', 'timeline_insert', { bin_id: fxColor.data.bin_id, track_id: fxTracks.find((t) => t.type === 'video')?.track_id, position: 0 }, null);
+  const un = await expectError('project_new (未保存は UNSAVED)', 'project_new', { width: 1280, height: 720, fps: 30 }, 'UNSAVED');
+  record('UNSAVED の文言に誤字が無い', /ことはできません/.test(un.text) && !/作できません/.test(un.text), un.text.slice(0, 120));
+
+  // D1: readOnlyHint と、モーダル中に実行してよいかは別の属性
+  const list = (await rpc('tools/list', {}, { token: tokenValue })).json?.result?.tools ?? [];
+  const hint = (n) => list.find((t) => t.name === n)?.annotations?.readOnlyHint;
+  record('timeline_state は readOnlyHint=true', hint('timeline_state') === true, `${hint('timeline_state')}`);
+  record('frame_preview は readOnlyHint=false（一時ファイルを書く）', hint('frame_preview') === false, `${hint('frame_preview')}`);
+  record('monitor_overlay・theme_set がある', ['monitor_overlay', 'theme_set'].every((n) => list.some((t) => t.name === n)), '');
+
+  // F1: 数値の引数の範囲
+  const bad = async (label, name, args) => {
+    const r = await call(name, args);
+    const ok = r.isError ? r.data.code === 'BAD_ARGUMENT' : true;
+    record(label, ok && !/INTERNAL/.test(r.text), r.isError ? `code=${r.data.code}` : '範囲に収めて成功');
+  };
+  await expectError('frame_preview (position "1e30" は拒否)', 'frame_preview', { position: '1e30' }, 'BAD_ARGUMENT');
+  await expectError('frame_preview (position "nan" は拒否)', 'frame_preview', { position: 'nan' }, 'BAD_ARGUMENT');
+  await expectError('frame_preview (position "inf" は拒否)', 'frame_preview', { position: 'inf' }, 'BAD_ARGUMENT');
+  await expectError('frame_preview (position 1e30 は拒否)', 'frame_preview', { position: 1e30 }, 'BAD_ARGUMENT');
+  await bad('history (limit=1e30)', 'history', { limit: 1e30 });
+  await expectError('action_list (offset=-1 は拒否)', 'action_list', { offset: -1 }, 'BAD_ARGUMENT');
+  await bad('timeline_state (track="abc")', 'timeline_state', { track: 'abc' });
+  await expectError('monitor_overlay (guides=9 は拒否)', 'monitor_overlay', { guides: 9 }, 'BAD_ARGUMENT');
+
+  // C: モニターの重ね表示とテーマ
+  const ov = await expectOk('monitor_overlay (読む)', 'monitor_overlay', {}, (d) => (typeof d.safe_zone === 'boolean' && typeof d.grid === 'boolean' ? null : JSON.stringify(d).slice(0, 200)));
+  const s0 = ov.data;
+  await expectOk('monitor_overlay (セーフエリア・グリッド・ガイド・タイムコードを変える)', 'monitor_overlay', { safe_zone: !s0.safe_zone, grid: !s0.grid, guides: 2, timecode: !s0.timecode }, (d) =>
+    d.safe_zone === !s0.safe_zone && d.grid === !s0.grid && d.guides === 2 && d.timecode === !s0.timecode ? null : JSON.stringify(d).slice(0, 300));
+  await expectOk('monitor_overlay (元へ戻す)', 'monitor_overlay', { safe_zone: s0.safe_zone, grid: s0.grid, guides: s0.guides, timecode: s0.timecode }, (d) =>
+    d.safe_zone === s0.safe_zone && d.grid === s0.grid && d.guides === s0.guides && d.timecode === s0.timecode ? null : JSON.stringify(d).slice(0, 300));
+  await expectError('monitor_overlay (clip に compare は拒否)', 'monitor_overlay', { monitor: 'clip', compare: true }, 'BAD_ARGUMENT');
+  const th = await expectOk('theme_set (一覧)', 'theme_set', {}, (d) => (Array.isArray(d.themes) && d.themes.length > 0 && d.current ? null : JSON.stringify(d).slice(0, 200)));
+  await expectError('theme_set (無い名前は拒否)', 'theme_set', { name: 'no-such-theme' }, 'BAD_ARGUMENT');
+  await expectOk('theme_set (今のテーマを選び直す)', 'theme_set', { name: th.data.current }, (d) => (d.current === th.data.current ? null : JSON.stringify(d).slice(0, 200)));
+
+  // N1: media_transcode の suffix
+  const binList = (await call('media_list', {})).data;
+  const anyBin = (binList.clips ?? binList.items ?? binList.media ?? [])[0]?.bin_id;
+  for (const suffix of ['../evil', 'a/b', 'a\\b', 'x:y']) {
+    await expectError(`media_transcode (suffix "${suffix}" は拒否)`, 'media_transcode', { bin_id: anyBin ?? '1', suffix }, 'BAD_ARGUMENT');
+  }
+
+  // W1: render の付随ファイル
+  await expectOk('guide_add (危険な名前)', 'guide_add', { comment: '../evil', position: 1 }, null);
+  await expectOk('guide_add (危険な名前 2)', 'guide_add', { comment: 'a/b', position: 2 }, null);
+  const pg = await expectError('render per_guide (ガイド名に ../ があれば拒否)', 'render', { output: join(dir, 'pg.mp4'), per_guide: true, encoder: 'cpu' }, 'BAD_ARGUMENT');
+  console.log('   ', pg.text.slice(0, 200));
+  await expectOk('undo (ガイドを戻す 2)', 'undo', {}, null);
+  await expectOk('undo (ガイドを戻す 1)', 'undo', {}, null);
+
+  // P1・save: project_save は既存の別ファイルを無条件に上書きしない
+  const a = join(dir, 'a.kdenlive');
+  const b = join(dir, 'b.kdenlive');
+  await expectOk('project_save (a へ)', 'project_save', { path: a }, () => (existsSync(a) ? null : 'ファイルが無い'));
+  await expectOk('project_save (b へ)', 'project_save', { path: b }, () => (existsSync(b) ? null : 'ファイルが無い'));
+  await expectError('project_save (既にある a へは overwrite 無しで拒否)', 'project_save', { path: a }, 'FAILED');
+  await expectOk('project_save (overwrite: true で a へ)', 'project_save', { path: a, overwrite: true }, null);
+  await expectOk('保存後に modified=false', 'kdenlive_status', {}, (d) => (d.project?.modified === false ? null : `modified=${d.project?.modified}`));
+
+  // 認証・接続（生のソケット）
+  const net = await import('node:net');
+  const raw = (text, waitMs = 600) =>
+    new Promise((resolve) => {
+      const s = net.connect(port, '127.0.0.1');
+      let buf = '';
+      s.on('data', (c) => (buf += c.toString()));
+      s.on('error', () => resolve(buf));
+      s.on('close', () => resolve(buf));
+      s.on('connect', () => s.write(text));
+      setTimeout(() => {
+        s.destroy();
+        resolve(buf);
+      }, waitMs);
+    });
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 9001, method: 'ping' });
+  const base = `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`;
+  const noAuth100 = await raw(`${base}Expect: 100-continue\r\n\r\n`);
+  record('Expect: 100-continue は認証の前に 100 を返さない（401）', !/100 Continue/.test(noAuth100) && /401/.test(noAuth100), noAuth100.split('\r\n')[0]);
+  const withAuth100 = await raw(`${base}Authorization: Bearer ${tokenValue}\r\nExpect: 100-continue\r\n\r\n`);
+  record('Expect: 100-continue は認証できれば 100 を返す', /100 Continue/.test(withAuth100), withAuth100.split('\r\n')[0]);
+  const dupAuth = await raw(`${base}Authorization: Bearer ${tokenValue}\r\nAuthorization: Bearer ${tokenValue}\r\n\r\n${body}`);
+  record('Authorization が 2 つあれば拒否（401）', /401/.test(dupAuth.split('\r\n')[0]), dupAuth.split('\r\n')[0]);
 }

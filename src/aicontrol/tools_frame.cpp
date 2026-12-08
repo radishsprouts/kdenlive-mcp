@@ -12,15 +12,20 @@
 #include "toolcore.h"
 
 #include "core.h"
+#include "doc/kdenlivedoc.h"
 #include "doc/kthumb.h"
+#include "kdenlivesettings.h"
 #include "mainwindow.h"
 #include "monitor/monitor.h"
 #include "monitor/monitormanager.h"
+#include "monitor/monitorproxy.h"
 #include "project/projectmanager.h"
 #include "timeline2/model/timelineitemmodel.hpp"
 
 #include <mlt++/Mlt.h>
 
+#include <KColorSchemeManager>
+#include <QAbstractItemModel>
 #include <QApplication>
 #include <QBuffer>
 #include <QDateTime>
@@ -30,6 +35,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QTimer>
+#include <QUuid>
 #include <QWidget>
 #include <algorithm>
 #include <cmath>
@@ -139,10 +145,18 @@ bool checkFrameRange(int frame, ToolResult &fail)
     return true;
 }
 
+/** 動いているフレームの描画作業の数（project_new・project_open 等が、producer の破棄を避けるために見る） */
+int g_activeFrameJobs = 0;
+
 /** フレームを描く作業。1枚描くたびにイベントループへ戻る */
 struct FrameJob
 {
+    FrameJob() { ++g_activeFrameJobs; }
+    ~FrameJob() { --g_activeFrameJobs; }
+    FrameJob(const FrameJob &) = delete;
+    FrameJob &operator=(const FrameJob &) = delete;
     std::unique_ptr<Mlt::Producer> producer;
+    QUuid projectUuid; // 作業を始めた時のプロジェクト。途中で開き直されたら止める
     QList<int> frames;
     QList<QImage> images; // 描いた原寸の画像
     std::function<void(FrameJob &)> done;
@@ -153,6 +167,13 @@ void stepFrames(const std::shared_ptr<FrameJob> &job)
 {
     if (job->images.size() >= job->frames.size()) {
         job->done(*job);
+        return;
+    }
+    // 1枚ごとにイベントループへ戻るので、その間にプロジェクトが開き直されることがある。producer とプロファイルが食い違うので続けない
+    KdenliveDoc *currentDoc = pCore->projectManager() ? pCore->projectManager()->current() : nullptr;
+    if (!currentDoc || currentDoc->uuid() != job->projectUuid) {
+        job->fail(
+            ToolResult::fail(Code::Failed, QStringLiteral("フレームを描いている間にプロジェクトが切り替わったため、中止しました。もう一度呼んでください")));
         return;
     }
     const int frame = job->frames.at(job->images.size());
@@ -180,6 +201,8 @@ bool startFrameJob(const QList<int> &frames, std::function<void(FrameJob &)> don
         reply(ToolResult::fail(Code::Failed, QStringLiteral("フレームを描くための producer を作れませんでした")));
         return false;
     }
+    KdenliveDoc *startDoc = pCore->projectManager() ? pCore->projectManager()->current() : nullptr;
+    job->projectUuid = startDoc ? startDoc->uuid() : QUuid();
     job->frames = frames;
     job->done = std::move(done);
     job->fail = [reply](const ToolResult &r) { reply(r); };
@@ -522,6 +545,138 @@ ToolResult toolMonitorPlay(const QJsonObject &args)
     return monitorState(requested);
 }
 
+// ---- monitor_overlay / theme ----
+
+static Monitor *overlayMonitor(const QString &which)
+{
+    MonitorManager *mm = pCore->monitorManager();
+    if (!mm) {
+        return nullptr;
+    }
+    return which == QLatin1String("clip") ? mm->clipMonitor() : mm->projectMonitor();
+}
+
+static QJsonObject overlayState(Monitor *monitor, bool clip)
+{
+    QJsonObject data;
+    const int info = clip ? KdenliveSettings::displayClipMonitorInfo() : KdenliveSettings::displayProjectMonitorInfo();
+    MonitorProxy *proxy = monitor->getControllerProxy();
+    data.insert(QStringLiteral("monitor"), clip ? QStringLiteral("clip") : QStringLiteral("project"));
+    data.insert(QStringLiteral("safe_zone"), proxy ? proxy->showSafezone() : false);
+    data.insert(QStringLiteral("guides"), proxy ? proxy->overlayType() : 0);
+    data.insert(QStringLiteral("grid"), KdenliveSettings::showMonitorGrid());
+    data.insert(QStringLiteral("info"), bool(info & Monitor::InfoOverlay));
+    data.insert(QStringLiteral("timecode"), bool(info & Monitor::TimecodeOverlay));
+    data.insert(QStringLiteral("markers"), bool(info & Monitor::MarkersOverlay));
+    data.insert(QStringLiteral("audio_waveform"), bool(info & Monitor::AudioWaveformOverlay));
+    data.insert(QStringLiteral("playback_fps"), bool(info & Monitor::PlaybackFpsOverlay));
+    data.insert(QStringLiteral("clip_jobs"), bool(info & Monitor::ClipJobsOverlay));
+    if (!clip) {
+        data.insert(QStringLiteral("compare"), monitor->effectSceneDisplayed(SceneType::MonitorSceneSplit));
+    }
+    return data;
+}
+
+ToolResult toolMonitorOverlay(const QJsonObject &args)
+{
+    const QString which = argString(args, QStringLiteral("monitor"));
+    if (!which.isEmpty() && which != QLatin1String("project") && which != QLatin1String("clip")) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("monitor は project か clip にしてください"));
+    }
+    const bool clip = which == QLatin1String("clip");
+    Monitor *monitor = overlayMonitor(which);
+    if (!monitor) {
+        return ToolResult::fail(Code::Failed, clip ? QStringLiteral("クリップモニターがありません") : QStringLiteral("プロジェクトモニターがありません"));
+    }
+    MonitorProxy *proxy = monitor->getControllerProxy();
+    if (args.contains(QStringLiteral("guides"))) {
+        const double g = args.value(QStringLiteral("guides")).toDouble(-1);
+        if (!(g >= 0 && g <= 5) || g != std::floor(g)) {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("guides は 0（なし）〜5 の整数にしてください"));
+        }
+    }
+    if (args.contains(QStringLiteral("compare")) && clip) {
+        return ToolResult::fail(Code::BadArgument,
+                                QStringLiteral("compare（比較の分割表示）はプロジェクトモニターだけです。monitor は project にしてください"));
+    }
+    if (proxy) {
+        if (args.contains(QStringLiteral("safe_zone"))) {
+            proxy->setShowSafezone(argBool(args, QStringLiteral("safe_zone")));
+        }
+        if (args.contains(QStringLiteral("guides"))) {
+            proxy->setOverlayType(argInt(args, QStringLiteral("guides"), 0));
+        }
+        if (args.contains(QStringLiteral("grid")) && argBool(args, QStringLiteral("grid")) != KdenliveSettings::showMonitorGrid()) {
+            proxy->switchGrid();
+        }
+    }
+    struct Bit
+    {
+        const char *key;
+        int bit;
+    };
+    const Bit bits[] = {{"info", Monitor::InfoOverlay},
+                        {"timecode", Monitor::TimecodeOverlay},
+                        {"markers", Monitor::MarkersOverlay},
+                        {"audio_waveform", Monitor::AudioWaveformOverlay},
+                        {"playback_fps", Monitor::PlaybackFpsOverlay},
+                        {"clip_jobs", Monitor::ClipJobsOverlay}};
+    for (const Bit &b : bits) {
+        const QString key = QLatin1String(b.key);
+        if (!args.contains(key)) {
+            continue;
+        }
+        const int now = clip ? KdenliveSettings::displayClipMonitorInfo() : KdenliveSettings::displayProjectMonitorInfo();
+        if (argBool(args, key) != bool(now & b.bit)) {
+            monitor->switchMonitorInfo(b.bit);
+        }
+    }
+    if (args.contains(QStringLiteral("compare"))) {
+        const bool want = argBool(args, QStringLiteral("compare"));
+        if (want != monitor->effectSceneDisplayed(SceneType::MonitorSceneSplit)) {
+            monitor->slotSwitchCompare(want);
+        }
+    }
+    return ToolResult::ok(overlayState(monitor, clip));
+}
+
+ToolResult toolThemeSet(const QJsonObject &args)
+{
+    KColorSchemeManager *manager = KColorSchemeManager::instance();
+    if (!manager || !manager->model()) {
+        return ToolResult::fail(Code::Failed, QStringLiteral("テーマの管理が使えません"));
+    }
+    const QString name = argString(args, QStringLiteral("name"));
+    QJsonArray names;
+    QAbstractItemModel *model = manager->model();
+    for (int i = 0; i < model->rowCount(); ++i) {
+        names.append(model->index(i, 0).data(Qt::DisplayRole).toString());
+    }
+    if (!name.isEmpty()) {
+        QModelIndex index = manager->indexForScheme(name);
+        if (!index.isValid()) {
+            index = manager->indexForSchemeId(name);
+        }
+        if (!index.isValid()) {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("そのテーマはありません。使えるのは次のとおりです: %1")
+                                                           .arg(QStringList([&] {
+                                                                    QStringList l;
+                                                                    for (const QJsonValue &v : names) {
+                                                                        l << v.toString();
+                                                                    }
+                                                                    return l;
+                                                                }())
+                                                                    .join(QStringLiteral("、"))));
+        }
+        manager->activateScheme(index);
+    }
+    QJsonObject data;
+    data.insert(QStringLiteral("current"), manager->activeSchemeName());
+    data.insert(QStringLiteral("current_id"), manager->activeSchemeId());
+    data.insert(QStringLiteral("themes"), names);
+    return ToolResult::ok(data);
+}
+
 // ---- monitor_zone ----
 
 ToolResult zoneState()
@@ -662,6 +817,11 @@ ToolResult toolFrameExport(const QJsonObject &args)
 
 } // namespace
 
+bool frameJobsRunning()
+{
+    return g_activeFrameJobs > 0;
+}
+
 void registerFrameTools(ToolRegistry &registry)
 {
     using namespace Schema;
@@ -688,6 +848,7 @@ void registerFrameTools(ToolRegistry &registry)
                                            {QStringLiteral("positions"), array(num(QString()), QStringLiteral("時刻（秒）の配列"))},
                                            {QStringLiteral("frames"), array(integer(QString()), QStringLiteral("フレーム番号の配列"))}}));
         d.readOnly = true;
+        d.sideEffects = true;
         d.blockedByDialog = true;
         d.async = toolFramePreview;
         registry.add(std::move(d));
@@ -705,6 +866,7 @@ void registerFrameTools(ToolRegistry &registry)
                                {QStringLiteral("columns"), integer(QStringLiteral("列の数 1〜12。省略は 4"))},
                                {QStringLiteral("labels"), boolean(QStringLiteral("各コマに時刻を入れる。省略は true"))}}));
         d.readOnly = true;
+        d.sideEffects = true;
         d.blockedByDialog = true;
         d.async = toolContactSheet;
         registry.add(std::move(d));
@@ -717,6 +879,7 @@ void registerFrameTools(ToolRegistry &registry)
             "ダイアログが開いていても答える。プロジェクトが無くても使える");
         d.inputSchema = object(withFormat({}));
         d.readOnly = true;
+        d.sideEffects = true;
         d.needsProject = false;
         d.sync = toolWindowScreenshot;
         registry.add(std::move(d));
@@ -760,6 +923,38 @@ void registerFrameTools(ToolRegistry &registry)
                       QStringLiteral(
                           "selection は選択中のクリップの範囲、project は全体、cursor_to_end は今の位置から終わりまで。in / out があればそちらが優先"))}});
         d.sync = toolMonitorZone;
+        registry.add(std::move(d));
+    }
+    {
+        ToolDef d;
+        d.name = QStringLiteral("monitor_overlay");
+        d.description =
+            QStringLiteral("モニターのガイドの重ね表示を読む・変える（セーフエリア・グリッド・ガイドの種類・情報の重ね表示・比較の分割表示）。"
+                           "引数なしで今の状態を返す。付けた引数だけ変える。いずれも画面の見え方の設定で、プロジェクトや書き出しの結果は変わらない");
+        d.inputSchema =
+            object({{QStringLiteral("monitor"), enumStr({QStringLiteral("project"), QStringLiteral("clip")}, QStringLiteral("対象のモニター。省略は project"))},
+                    {QStringLiteral("safe_zone"), boolean(QStringLiteral("セーフエリアを重ねる"))},
+                    {QStringLiteral("grid"), boolean(QStringLiteral("グリッドを重ねる（両方のモニターで共通）"))},
+                    {QStringLiteral("guides"), integerRange(QStringLiteral("ガイドの種類 0（なし）〜5。利用者の画面の切り替えと同じ順"), 0, 5)},
+                    {QStringLiteral("info"), boolean(QStringLiteral("情報（ルーラー）の重ね表示"))},
+                    {QStringLiteral("timecode"), boolean(QStringLiteral("タイムコードの重ね表示"))},
+                    {QStringLiteral("markers"), boolean(QStringLiteral("マーカーの重ね表示"))},
+                    {QStringLiteral("audio_waveform"), boolean(QStringLiteral("音の波形の重ね表示"))},
+                    {QStringLiteral("playback_fps"), boolean(QStringLiteral("再生のフレームレートの重ね表示"))},
+                    {QStringLiteral("clip_jobs"), boolean(QStringLiteral("クリップのジョブの重ね表示"))},
+                    {QStringLiteral("compare"), boolean(QStringLiteral("比較の分割表示（エフェクトの有無を左右に並べる。プロジェクトモニターだけ）"))}});
+        d.sync = toolMonitorOverlay;
+        d.needsProject = false;
+        registry.add(std::move(d));
+    }
+    {
+        ToolDef d;
+        d.name = QStringLiteral("theme_set");
+        d.description = QStringLiteral(
+            "Kdenlive のテーマ（配色）を読む・選ぶ。引数なしで今のテーマと選べる一覧を返す。name（一覧の名前かID）で切り替える。画面の見た目だけが変わる");
+        d.inputSchema = object({{QStringLiteral("name"), str(QStringLiteral("テーマの名前（例: Breeze Dark）か ID。省略で一覧だけ返す"))}});
+        d.sync = toolThemeSet;
+        d.needsProject = false;
         registry.add(std::move(d));
     }
     {

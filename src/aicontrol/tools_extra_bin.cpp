@@ -533,6 +533,14 @@ QMap<QString, QStringList> transcodeProfiles()
 
 ToolResult mediaTranscode(const QJsonObject &args)
 {
+    // suffix は「元のファイル名 + suffix + 拡張子」の一部になる。区切り文字や .. があると、別のフォルダへ出てしまう
+    const QString transcodeSuffix = argString(args, QStringLiteral("suffix"));
+    if (isUnsafeNamePart(transcodeSuffix)) {
+        return ToolResult::fail(
+            Code::BadArgument,
+            QStringLiteral("suffix「%1」に、ファイル名に使えない文字（/ \\ : * ? \" < > | や ..）が入っています。英数字・日本語・- _ . だけにしてください")
+                .arg(transcodeSuffix));
+    }
     const QMap<QString, QStringList> profiles = transcodeProfiles();
     const QString profile = argString(args, QStringLiteral("profile"));
     if (profile.isEmpty() || !profiles.contains(profile)) {
@@ -571,8 +579,7 @@ ToolResult mediaTranscode(const QJsonObject &args)
     info.vCodec = clip->videoCodecProperty(QStringLiteral("pix_fmt"));
     info.fps_info = clip->fpsInfo();
     const QString params = profiles.value(profile).first();
-    TranscodeTask::start(binOwner(id), argString(args, QStringLiteral("suffix")), QString(), params, info, in.present ? in.frames : -1,
-                         out.present ? out.frames : -1, false, clip.get());
+    TranscodeTask::start(binOwner(id), transcodeSuffix, QString(), params, info, in.present ? in.frames : -1, out.present ? out.frames : -1, false, clip.get());
     QJsonObject data;
     data.insert(QStringLiteral("bin_id"), id);
     data.insert(QStringLiteral("profile"), profile);
