@@ -56,6 +56,8 @@ struct ToolDef
     QJsonObject inputSchema;
     /** 読むだけ。ダイアログが開いていても答え、undo のマクロで包まない */
     bool readOnly{false};
+    /** 読むだけだが、アプリ内部の状態を一時的に触る（フレームの描画など）。ダイアログが開いている間は DIALOG_OPEN にする */
+    bool blockedByDialog{false};
     /** プロジェクトが開かれていないと NO_PROJECT を返す */
     bool needsProject{true};
     /** 編集ツール。1回の呼び出しが undo 1回（題名は「AI: 」+ undoTitle）になるようマクロで包む */
@@ -90,6 +92,9 @@ void registerTitleTools(ToolRegistry &registry);
 void registerTransitionTools(ToolRegistry &registry);
 void registerEffectTools(ToolRegistry &registry);
 void registerSubtitleTools(ToolRegistry &registry);
+void registerFrameTools(ToolRegistry &registry);
+void registerRenderTools(ToolRegistry &registry);
+void registerQcTools(ToolRegistry &registry);
 
 // ---- JSON Schema の組み立て ----
 namespace Schema {
@@ -135,6 +140,18 @@ struct ServerInfo
     QString message;   // 待ち受けられなかった理由など
 };
 ServerInfo &serverInfo();
+
+// ---- 一時ファイル ----
+
+/** 一時ファイルの置き場所（%LOCALAPPDATA%\kdenlive-ai-control\tmp）。無ければ作る */
+QString aiTempDir();
+/** 一時フォルダの1日より古いファイルを消す（起動のたびに1回） */
+void cleanupAiTemp();
+
+/** 書き出しが走っているか（app_quit が終了を止めるのに使う） */
+bool renderJobsRunning();
+/** 書き出しの job_id から出力先のパスを返す。無ければ空 */
+QString renderJobOutput(const QString &jobId);
 
 // ---- ツールの実行 ----
 

@@ -13,7 +13,10 @@ set(kdenlive_SRCS
   aicontrol/titlexml.cpp
   aicontrol/tools_bin.cpp
   aicontrol/tools_effects.cpp
+  aicontrol/tools_frame.cpp
   aicontrol/tools_project.cpp
+  aicontrol/tools_qc.cpp
+  aicontrol/tools_render.cpp
   aicontrol/tools_subtitle.cpp
   aicontrol/tools_timeline.cpp
   aicontrol/tools_title.cpp

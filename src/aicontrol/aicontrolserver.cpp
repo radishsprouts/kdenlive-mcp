@@ -43,6 +43,8 @@ AiControlServer::AiControlServer(QObject *parent)
     ServerInfo &info = serverInfo();
     info.port = port;
 
+    cleanupAiTemp();
+
     const QString token = RelayToken::generate();
     m_http = new McpHttpServer(token, this);
     m_dispatcher = new McpDispatcher(this);

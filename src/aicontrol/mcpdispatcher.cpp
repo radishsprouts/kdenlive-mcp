@@ -171,12 +171,14 @@ void McpDispatcher::handleToolCall(const QJsonValue &id, const QJsonObject &para
 
 void McpDispatcher::submit(const ToolDef *def, const QJsonObject &args, ToolReply reply)
 {
-    if (!def->readOnly) {
+    if (!def->readOnly || def->blockedByDialog) {
         // モーダルなダイアログの入れ子のイベントループの中で状態を変えると、内部の状態が壊れる。受け付けずに知らせる
         if (QApplication::activeModalWidget()) {
             reply(dialogOpenResult());
             return;
         }
+    }
+    if (!def->readOnly) {
         if (m_busy) {
             m_queue.enqueue({def, args, std::move(reply)});
             return;

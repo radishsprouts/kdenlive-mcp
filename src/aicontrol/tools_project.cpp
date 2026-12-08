@@ -346,6 +346,13 @@ ToolResult toolProjectSave(const QJsonObject &args)
 void toolAppQuit(const QJsonObject &args, ToolReply reply)
 {
     const bool force = argBool(args, QStringLiteral("force"), false);
+    if (renderJobsRunning() && !force) {
+        reply(ToolResult::fail(
+            Code::Failed,
+            QStringLiteral(
+                "書き出しが実行中のため、終了しません。render_wait で終わるのを待つか、render_abort で止めてください（捨ててよい時だけ force: true）")));
+        return;
+    }
     KdenliveDoc *doc = (pCore && pCore->projectManager()) ? pCore->projectManager()->current() : nullptr;
     if (doc && doc->isModified()) {
         if (!force) {

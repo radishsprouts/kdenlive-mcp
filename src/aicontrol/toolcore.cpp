@@ -6,6 +6,11 @@
 
 #include "core.h"
 
+#include <QDateTime>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <cmath>
@@ -118,6 +123,32 @@ void registerAllTools(ToolRegistry &registry)
     registerTransitionTools(registry);
     registerEffectTools(registry);
     registerSubtitleTools(registry);
+    registerFrameTools(registry);
+    registerRenderTools(registry);
+    registerQcTools(registry);
+}
+
+QString aiTempDir()
+{
+    QString base = qEnvironmentVariable("LOCALAPPDATA");
+    if (base.isEmpty()) {
+        base = QDir::homePath() + QStringLiteral("/.cache");
+    }
+    const QString dir = QDir(base).absoluteFilePath(QStringLiteral("kdenlive-ai-control/tmp"));
+    QDir().mkpath(dir);
+    return dir;
+}
+
+void cleanupAiTemp()
+{
+    const QDateTime limit = QDateTime::currentDateTime().addDays(-1);
+    QDirIterator it(aiTempDir(), QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        if (QFileInfo(path).lastModified() < limit) {
+            QFile::remove(path);
+        }
+    }
 }
 
 // ---- Schema ----
