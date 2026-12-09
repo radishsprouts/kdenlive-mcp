@@ -34,6 +34,8 @@ struct PortraitSpec
     int width{0};                         // 差分の PNG の大きさ（全差分で同じ）
     int height{0};
     QMap<QString, QString> parts; // closed / open / a i u e o / blink → PNG のパス
+    /** 表情名 → その表情の差分（closed / open は必須、a i u e o / blink は任意）。表情の絵が無い行は parts の絵のまま */
+    QMap<QString, QMap<QString, QString>> expressions;
 };
 
 /** プロジェクトに登録した立ち絵（キャラクター名 → 設定） */
@@ -63,6 +65,17 @@ struct PlacedLine
     int startFrame{0}; // 音声のクリップの始まり（タイムラインのフレーム）
     int endFrame{0};   // 音声のクリップの終わり（含まない）
     Voicevox::MoraTimeline timeline;
+    QString expression;      // 表情名（空は既定の絵）。この行の頭から次の行の頭まで保つ。登録の無い表情は既定の絵のまま
+    double bounceScale{1.0}; // 話し始めの跳ねの倍率。1 が既定、0 は跳ねない、負は沈む
+    int portrait{0};         // 0 指定なし / 1 この行の間は立ち絵を出さない / 2 この行の間は（区間の「隠す」があっても）出す
+};
+
+/** 立ち絵を出し入れする時刻（行をまたぐ区間を表す。台本の「[立ち絵] 隠す / 出す」） */
+struct PortraitEvent
+{
+    int frame{0};      // タイムラインのフレーム
+    QString character; // 空なら全員
+    bool hide{true};   // true で隠す、false で出す
 };
 
 struct PortraitOptions
@@ -74,6 +87,7 @@ struct PortraitOptions
     bool dimInactive{false};   // 話していない側を暗くする
     double dimLevel{0.7};      // 暗くした時の明るさ（1 が元）。仮の値
     QJsonObject trackMap;      // キャラクター名 → {base, mouth}（既存のトラックを使う時）
+    QList<PortraitEvent> events; // 出し入れ（時刻順でなくてよい。同じ時刻は並びの順）
 };
 
 /**
@@ -82,7 +96,7 @@ struct PortraitOptions
  */
 ToolResult buildPortraits(const QList<PlacedLine> &lines, const QMap<QString, QString> &binIds, const PortraitOptions &options, QJsonObject &info);
 
-/** 立ち絵の PNG のパス（使う差分すべて） */
-QStringList portraitFiles(const PortraitSpec &spec);
+/** 立ち絵の PNG のパス（既定の差分すべてと、expressions に挙げた表情の差分。登録の無い表情は無視する） */
+QStringList portraitFiles(const PortraitSpec &spec, const QStringList &expressions = QStringList());
 
 } // namespace AiControl

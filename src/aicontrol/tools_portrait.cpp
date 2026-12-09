@@ -60,6 +60,17 @@ QJsonObject specToJson(const PortraitSpec &s)
     o.insert(QStringLiteral("width"), s.width);
     o.insert(QStringLiteral("height"), s.height);
     o.insert(QStringLiteral("parts"), parts);
+    if (!s.expressions.isEmpty()) {
+        QJsonObject expressions;
+        for (auto e = s.expressions.constBegin(); e != s.expressions.constEnd(); ++e) {
+            QJsonObject ep;
+            for (auto it = e.value().constBegin(); it != e.value().constEnd(); ++it) {
+                ep.insert(it.key(), it.value());
+            }
+            expressions.insert(e.key(), ep);
+        }
+        o.insert(QStringLiteral("expressions"), expressions);
+    }
     return o;
 }
 
@@ -74,6 +85,15 @@ PortraitSpec specFromJson(const QString &name, const QJsonObject &o)
     const QJsonObject parts = o.value(QStringLiteral("parts")).toObject();
     for (auto it = parts.begin(); it != parts.end(); ++it) {
         s.parts.insert(it.key(), it.value().toString());
+    }
+    const QJsonObject expressions = o.value(QStringLiteral("expressions")).toObject();
+    for (auto e = expressions.begin(); e != expressions.end(); ++e) {
+        QMap<QString, QString> ep;
+        const QJsonObject eo = e.value().toObject();
+        for (auto it = eo.begin(); it != eo.end(); ++it) {
+            ep.insert(it.key(), it.value().toString());
+        }
+        s.expressions.insert(e.key(), ep);
     }
     return s;
 }
@@ -97,17 +117,35 @@ ToolResult portraitRegister(const QJsonObject &args)
     }
     PortraitSpec spec;
     spec.name = name;
-    spec.side = argString(args, QStringLiteral("position"));
-    if (spec.side.isEmpty()) {
-        spec.side = QStringLiteral("left");
+    // expression を渡すと、登録済みの立ち絵の「表情」の差分として登録する（位置・大きさ・既定の差分は変えない）
+    const QString expression = argString(args, QStringLiteral("expression")).trimmed();
+    const PortraitSpec previous = loadPortraits().value(name);
+    if (!expression.isEmpty()) {
+        if (!pCore->currentDoc()) {
+            return ToolResult::fail(Code::NoProject, QStringLiteral("プロジェクトが開かれていません"));
+        }
+        if (previous.name.isEmpty() || previous.parts.isEmpty()) {
+            return ToolResult::fail(
+                Code::NotFound,
+                QStringLiteral("立ち絵「%1」が登録されていません。先に expression なしで既定の差分（closed・open）を登録してください").arg(name));
+        }
+        spec = previous;
+    } else {
+        spec.side = argString(args, QStringLiteral("position"));
+        if (spec.side.isEmpty()) {
+            spec.side = QStringLiteral("left");
+        }
+        if (spec.side != QLatin1String("left") && spec.side != QLatin1String("right")) {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("position は \"left\"（左下）か \"right\"（右下）にしてください"));
+        }
+        spec.heightRatio = args.value(QStringLiteral("height_ratio")).isDouble() ? args.value(QStringLiteral("height_ratio")).toDouble() : 0.4;
+        if (spec.heightRatio <= 0.05 || spec.heightRatio > 1.0) {
+            return ToolResult::fail(Code::BadArgument,
+                                    QStringLiteral("height_ratio（画面の高さに対する割合）は 0.05 より大きく 1 以下にしてください。例: 0.4"));
+        }
     }
-    if (spec.side != QLatin1String("left") && spec.side != QLatin1String("right")) {
-        return ToolResult::fail(Code::BadArgument, QStringLiteral("position は \"left\"（左下）か \"right\"（右下）にしてください"));
-    }
-    spec.heightRatio = args.value(QStringLiteral("height_ratio")).isDouble() ? args.value(QStringLiteral("height_ratio")).toDouble() : 0.4;
-    if (spec.heightRatio <= 0.05 || spec.heightRatio > 1.0) {
-        return ToolResult::fail(Code::BadArgument, QStringLiteral("height_ratio（画面の高さに対する割合）は 0.05 より大きく 1 以下にしてください。例: 0.4"));
-    }
+    // 差分の登録先（表情の登録なら、その表情の差分。既定の差分は previous のまま）
+    QMap<QString, QString> target;
     // dir（差分の PNG が入ったフォルダ。closed.png・open.png・a.png … blink.png）と、差分ごとのパスの両方を受ける
     const QString dir = argString(args, QStringLiteral("dir"));
     if (!dir.isEmpty() && !QFileInfo(dir).isDir()) {
@@ -146,12 +184,33 @@ ToolResult portraitRegister(const QJsonObject &args)
                     .arg(spec.width)
                     .arg(spec.height));
         }
-        spec.parts.insert(part, info.absoluteFilePath());
+        target.insert(part, info.absoluteFilePath());
     }
-    if (!spec.parts.contains(QStringLiteral("closed")) || !spec.parts.contains(QStringLiteral("open"))) {
+    if (!target.contains(QStringLiteral("closed")) || !target.contains(QStringLiteral("open"))) {
         return ToolResult::fail(Code::BadArgument,
                                 QStringLiteral("closed（口を閉じた絵）と open（口を開けた絵）は必須です。dir に closed.png と open.png を置くか、"
                                                "closed・open にパスを指定してください。a i u e o（母音ごとの口）と blink（目パチ）は任意です"));
+    }
+    QStringList droppedExpressions;
+    if (expression.isEmpty()) {
+        spec.parts = target;
+        // 既定の差分の大きさが変わったら、大きさの違う表情の絵は使えないので外す
+        for (auto e = previous.expressions.constBegin(); e != previous.expressions.constEnd(); ++e) {
+            bool sameSize = true;
+            for (auto it = e.value().constBegin(); it != e.value().constEnd(); ++it) {
+                const QSize size = QImageReader(it.value()).size();
+                if (size.width() != spec.width || size.height() != spec.height) {
+                    sameSize = false;
+                }
+            }
+            if (sameSize) {
+                spec.expressions.insert(e.key(), e.value());
+            } else {
+                droppedExpressions << e.key();
+            }
+        }
+    } else {
+        spec.expressions.insert(expression, target);
     }
     KdenliveDoc *doc = pCore->currentDoc();
     if (!doc) {
@@ -159,7 +218,7 @@ ToolResult portraitRegister(const QJsonObject &args)
     }
     const QString before = doc->getDocumentProperty(PortraitProperty);
     QJsonObject all = QJsonDocument::fromJson(before.toUtf8()).object();
-    const bool replaced = all.contains(name);
+    const bool replaced = expression.isEmpty() ? all.contains(name) : previous.expressions.contains(expression);
     all.insert(name, specToJson(spec));
     const QString after = QString::fromUtf8(QJsonDocument(all).toJson(QJsonDocument::Compact));
     Fun redo = [after]() {
@@ -179,10 +238,20 @@ ToolResult portraitRegister(const QJsonObject &args)
 
     QJsonObject data = specToJson(spec);
     data.insert(QStringLiteral("replaced"), replaced);
-    data.insert(QStringLiteral("has_vowel_mouths"), spec.parts.contains(QStringLiteral("a")) && spec.parts.contains(QStringLiteral("i")) &&
-                                                        spec.parts.contains(QStringLiteral("u")) && spec.parts.contains(QStringLiteral("e")) &&
-                                                        spec.parts.contains(QStringLiteral("o")));
-    data.insert(QStringLiteral("has_blink"), spec.parts.contains(QStringLiteral("blink")));
+    data.insert(QStringLiteral("has_vowel_mouths"), target.contains(QStringLiteral("a")) && target.contains(QStringLiteral("i")) &&
+                                                        target.contains(QStringLiteral("u")) && target.contains(QStringLiteral("e")) &&
+                                                        target.contains(QStringLiteral("o")));
+    data.insert(QStringLiteral("has_blink"), target.contains(QStringLiteral("blink")));
+    data.insert(QStringLiteral("expression_names"), QJsonArray::fromStringList(spec.expressions.keys()));
+    if (!expression.isEmpty()) {
+        data.insert(QStringLiteral("registered_expression"), expression);
+        return ToolResult::ok(data, QStringLiteral("立ち絵「%1」の表情「%2」を登録しました").arg(name, expression));
+    }
+    if (!droppedExpressions.isEmpty()) {
+        data.insert(QStringLiteral("dropped_expressions"), QJsonArray::fromStringList(droppedExpressions));
+        return ToolResult::ok(data, QStringLiteral("立ち絵「%1」を登録しました（大きさが変わったので、表情 %2 は外しました。登録し直してください）")
+                                        .arg(name, droppedExpressions.join(QStringLiteral("・"))));
+    }
     return ToolResult::ok(data, QStringLiteral("立ち絵「%1」を登録しました").arg(name));
 }
 
@@ -193,27 +262,103 @@ struct Interval
     int start{0};
     int end{0}; // 含まない
     QString part;
+    QString expression; // この口を置く時の表情（空は既定の絵）
 };
 
-/** 跳ねる動き。話し始めの s フレームで 0 → 上へ height → 0（長さ length フレーム、上がるのは up フレーム） */
+using Span = std::pair<int, int>; // [first, second)
+
+/** 重なる区間・隣り合う区間をまとめ、空の区間を捨てる */
+std::vector<Span> mergeSpans(std::vector<Span> spans)
+{
+    std::sort(spans.begin(), spans.end());
+    std::vector<Span> out;
+    for (const Span &s : spans) {
+        if (s.second <= s.first) {
+            continue;
+        }
+        if (!out.empty() && s.first <= out.back().second) {
+            out.back().second = std::max(out.back().second, s.second);
+        } else {
+            out.push_back(s);
+        }
+    }
+    return out;
+}
+
+/** from の各区間から remove の区間を取り除く */
+std::vector<Span> subtractSpans(const std::vector<Span> &from, std::vector<Span> remove)
+{
+    remove = mergeSpans(std::move(remove));
+    std::vector<Span> out;
+    for (const Span &f : from) {
+        int cursor = f.first;
+        for (const Span &r : remove) {
+            if (r.second <= cursor) {
+                continue;
+            }
+            if (r.first >= f.second) {
+                break;
+            }
+            if (r.first > cursor) {
+                out.push_back({cursor, r.first});
+            }
+            cursor = std::max(cursor, r.second);
+            if (cursor >= f.second) {
+                break;
+            }
+        }
+        if (cursor < f.second) {
+            out.push_back({cursor, f.second});
+        }
+    }
+    return out;
+}
+
+bool coversFrame(const std::vector<Span> &spans, int t)
+{
+    for (const Span &s : spans) {
+        if (t >= s.first && t < s.second) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool touchesSpan(const std::vector<Span> &spans, int a, int b)
+{
+    for (const Span &s : spans) {
+        if (a < s.second && b > s.first) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** 跳ねる動き。話し始めの s フレームで 0 → 上へ height × 倍率 → 0（長さ length フレーム、上がるのは up フレーム）。倍率が負なら沈む */
 struct Bounce
 {
-    std::vector<int> starts;
+    struct Start
+    {
+        int frame{0};
+        double scale{1.0};
+    };
+    std::vector<Start> starts;
     int length{6};
     int up{2};
     int height{1};
 
     int offset(int t) const
     {
-        for (int s : starts) {
-            if (t < s || t >= s + length) {
+        for (const Start &s : starts) {
+            if (t < s.frame || t >= s.frame + length) {
                 continue;
             }
-            const int d = t - s;
+            const int d = t - s.frame;
+            const double h = double(height) * s.scale;
             if (d <= up) {
-                return -int(std::lround(double(height) * d / up));
+                return -int(std::lround(h * d / up));
             }
-            return -int(std::lround(double(height) * (1.0 - double(d - up) / double(length - up))));
+            return -int(std::lround(h * (1.0 - double(d - up) / double(length - up))));
         }
         return 0;
     }
@@ -221,8 +366,8 @@ struct Bounce
     std::vector<int> breakpoints(int from, int to) const
     {
         std::vector<int> out;
-        for (int s : starts) {
-            for (int p : {s, s + up, s + length}) {
+        for (const Start &s : starts) {
+            for (int p : {s.frame, s.frame + up, s.frame + length}) {
                 if (p > from && p < to) {
                     out.push_back(p);
                 }
@@ -341,17 +486,17 @@ bool setBrightness(const std::shared_ptr<TimelineItemModel> &tl, int clipId, con
     return true;
 }
 
-QString partForVowel(const PortraitSpec &spec, const QString &vowel)
+QString partForVowel(const QMap<QString, QString> &parts, const QString &vowel)
 {
     const QString v = vowel.toLower();
-    if (spec.parts.contains(v) && v.size() == 1) {
+    if (parts.contains(v) && v.size() == 1) {
         return v;
     }
     return QStringLiteral("open");
 }
 
-/** 1 行ぶんのモーラから、口を開ける区間（タイムラインのフレーム）を作る */
-void mouthIntervals(const PlacedLine &line, const PortraitSpec &spec, double fps, std::vector<Interval> &out)
+/** 1 行ぶんのモーラから、口を開ける区間（タイムラインのフレーム）を作る。parts は、その行の表情（空なら既定）の差分 */
+void mouthIntervals(const PlacedLine &line, const QMap<QString, QString> &parts, const QString &expression, double fps, std::vector<Interval> &out)
 {
     std::vector<Interval> local;
     for (const Voicevox::Mora &m : line.timeline.moras) {
@@ -361,7 +506,8 @@ void mouthIntervals(const PlacedLine &line, const PortraitSpec &spec, double fps
         Interval iv;
         iv.start = std::max(line.startFrame, line.startFrame + int(std::lround(m.start * fps)));
         iv.end = std::min(line.endFrame, line.startFrame + int(std::lround(m.end * fps)));
-        iv.part = partForVowel(spec, m.vowel);
+        iv.part = partForVowel(parts, m.vowel);
+        iv.expression = expression;
         if (iv.end > iv.start) {
             local.push_back(iv);
         }
@@ -395,6 +541,14 @@ void mouthIntervals(const PlacedLine &line, const PortraitSpec &spec, double fps
     }
 }
 
+/** 表情を保つ区間（その行の頭から、次の行の頭まで） */
+struct ExprSpan
+{
+    int start{0};
+    int end{0};
+    QString name;
+};
+
 struct CharacterPlan
 {
     QString name;
@@ -403,6 +557,21 @@ struct CharacterPlan
     Geometry geometry;
     int baseTrack{-1};
     int mouthTrack{-1};
+    std::vector<Span> hidden;        // 立ち絵を出さない区間
+    std::vector<ExprSpan> exprSpans; // 表情を保つ区間（既定の絵の区間は持たない）
+
+    /** フレーム t の表情（既定の絵は空） */
+    QString exprAt(int t) const
+    {
+        for (const ExprSpan &e : exprSpans) {
+            if (t >= e.start && t < e.end) {
+                return e.name;
+            }
+        }
+        return QString();
+    }
+    /** 表情 e（空は既定）の差分 */
+    QMap<QString, QString> partsOf(const QString &e) const { return e.isEmpty() ? spec.parts : spec.expressions.value(e); }
 };
 
 } // namespace
@@ -417,11 +586,22 @@ QMap<QString, PortraitSpec> loadPortraits()
     return out;
 }
 
-QStringList portraitFiles(const PortraitSpec &spec)
+QStringList portraitFiles(const PortraitSpec &spec, const QStringList &expressions)
 {
     QStringList files;
     for (auto it = spec.parts.constBegin(); it != spec.parts.constEnd(); ++it) {
         files << it.value();
+    }
+    for (const QString &e : expressions) {
+        if (!spec.expressions.contains(e)) {
+            continue;
+        }
+        const QMap<QString, QString> parts = spec.expressions.value(e);
+        for (auto it = parts.constBegin(); it != parts.constEnd(); ++it) {
+            if (!files.contains(it.value())) {
+                files << it.value();
+            }
+        }
     }
     return files;
 }
@@ -467,6 +647,17 @@ ToolResult buildPortraits(const QList<PlacedLine> &lines, const QMap<QString, QS
         return ToolResult::fail(Code::Failed, QStringLiteral("立ち絵を置く範囲の長さが 0 です"));
     }
 
+    // 行を時間の順に並べる（表情を保つ区間は「次の行の頭まで」）
+    std::vector<const PlacedLine *> ordered;
+    for (const PlacedLine &line : lines) {
+        ordered.push_back(&line);
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [](const PlacedLine *a, const PlacedLine *b) { return a->startFrame < b->startFrame; });
+
+    // 出し入れの指示（時刻順。同じ時刻は並びの順）
+    QList<PortraitEvent> events = options.events;
+    std::stable_sort(events.begin(), events.end(), [](const PortraitEvent &a, const PortraitEvent &b) { return a.frame < b.frame; });
+
     const int bounceFrames = std::max(2, int(std::lround(options.bounceSeconds * fps)));
     Bounce bounceTemplate;
     bounceTemplate.length = bounceFrames;
@@ -474,10 +665,76 @@ ToolResult buildPortraits(const QList<PlacedLine> &lines, const QMap<QString, QS
     bounceTemplate.height = std::max(1, int(std::lround(options.bounceHeight * frame.height())));
 
     QJsonArray summary;
+    QStringList unknownExpressions; // 登録が無く、既定の絵のままにした表情（「キャラクター/表情」）
     for (CharacterPlan &plan : plans) {
         const PortraitSpec &spec = plan.spec;
+
+        // 表情を保つ区間
+        for (size_t i = 0; i < ordered.size(); ++i) {
+            const PlacedLine *line = ordered[i];
+            if (line->character != plan.name || line->expression.isEmpty()) {
+                continue;
+            }
+            if (!spec.expressions.contains(line->expression)) {
+                const QString label = QStringLiteral("%1/%2").arg(plan.name, line->expression);
+                if (!unknownExpressions.contains(label)) {
+                    unknownExpressions << label;
+                }
+                continue;
+            }
+            const int until =
+                i + 1 < ordered.size() ? std::max(ordered[i + 1]->startFrame, line->startFrame + 1) : std::max(line->endFrame, line->startFrame + 1);
+            if (!plan.exprSpans.empty() && plan.exprSpans.back().end == line->startFrame && plan.exprSpans.back().name == line->expression) {
+                plan.exprSpans.back().end = until;
+            } else {
+                plan.exprSpans.push_back({line->startFrame, until, line->expression});
+            }
+        }
+        // 立ち絵を出さない区間: 台本の「隠す / 出す」（全員宛て・このキャラ宛て）と、行ごとの portrait の指定
+        {
+            std::vector<Span> hidden;
+            bool hiding = false;
+            int from = start;
+            for (const PortraitEvent &e : std::as_const(events)) {
+                if (!e.character.isEmpty() && e.character != plan.name) {
+                    continue;
+                }
+                if (e.hide && !hiding) {
+                    hiding = true;
+                    from = e.frame;
+                } else if (!e.hide && hiding) {
+                    hiding = false;
+                    hidden.push_back({from, e.frame});
+                }
+            }
+            if (hiding) {
+                hidden.push_back({from, end});
+            }
+            std::vector<Span> shown;
+            for (const PlacedLine *line : plan.lines) {
+                if (line->portrait == 1) {
+                    hidden.push_back({line->startFrame, line->endFrame});
+                } else if (line->portrait == 2) {
+                    shown.push_back({line->startFrame, line->endFrame});
+                }
+            }
+            hidden = subtractSpans(mergeSpans(hidden), shown);
+            // 置く範囲の内側だけにする
+            std::vector<Span> clipped;
+            for (const Span &h : hidden) {
+                clipped.push_back({std::max(h.first, start), std::min(h.second, end)});
+            }
+            plan.hidden = mergeSpans(clipped);
+        }
+
         // 画像のパスから bin_id を引けること
-        for (const QString &path : portraitFiles(spec)) {
+        QStringList usedExpressions;
+        for (const PlacedLine *line : plan.lines) {
+            if (!line->expression.isEmpty() && !usedExpressions.contains(line->expression)) {
+                usedExpressions << line->expression;
+            }
+        }
+        for (const QString &path : portraitFiles(spec, usedExpressions)) {
             if (!binIds.contains(path)) {
                 return ToolResult::fail(Code::Failed, QStringLiteral("立ち絵の画像がビンにありません: %1").arg(path));
             }
@@ -510,24 +767,18 @@ ToolResult buildPortraits(const QList<PlacedLine> &lines, const QMap<QString, QS
             }
         }
 
+        // 跳ね（行ごとの倍率。0 の行は跳ねない）
         Bounce bounce = bounceTemplate;
         for (const PlacedLine *line : plan.lines) {
-            bounce.starts.push_back(line->startFrame);
+            if (line->bounceScale != 0.0) {
+                bounce.starts.push_back({line->startFrame, line->bounceScale});
+            }
         }
-        std::sort(bounce.starts.begin(), bounce.starts.end());
+        std::sort(bounce.starts.begin(), bounce.starts.end(), [](const Bounce::Start &a, const Bounce::Start &b) { return a.frame < b.frame; });
 
         QString error;
-        // 口を閉じた絵（全長）
-        int baseClip = -1;
-        if (!placeImage(tl, binIds.value(spec.parts.value(QStringLiteral("closed"))), plan.baseTrack, start, total, baseClip, error)) {
-            return ToolResult::fail(Code::Failed, error);
-        }
-        const int baseIn = tl->getClipIn(baseClip);
-        if (!setTransform(tl, baseClip, rectKeyframes(plan.geometry, bounce, start, total, baseIn), error)) {
-            return ToolResult::fail(Code::Failed, error);
-        }
-        // 話していない間は暗くする（任意）。話している区間（行の音声の区間）の外が暗い
-        std::vector<std::pair<int, int>> speaking;
+        // 話している区間（行の音声の区間）
+        std::vector<Span> speaking;
         for (const PlacedLine *line : plan.lines) {
             speaking.push_back({line->startFrame, line->endFrame});
         }
@@ -544,37 +795,100 @@ ToolResult buildPortraits(const QList<PlacedLine> &lines, const QMap<QString, QS
             return 0; // 話していない
         };
         const QString dimText = QString::number(options.dimLevel, 'g', 4);
-        if (options.dimInactive) {
-            QMap<int, QString> levels;
-            levels.insert(start, dimText);
-            for (const auto &s : speaking) {
-                levels.insert(s.first, QStringLiteral("1"));
-                if (s.second < start + total) {
-                    levels.insert(s.second, dimText);
+
+        // 口を閉じた絵（全長）。表情の切り替え・立ち絵を出さない区間で区切る
+        struct Segment
+        {
+            int a{0};
+            int b{0};
+            QString expression;
+        };
+        std::vector<int> cuts{start, end};
+        for (const ExprSpan &e : plan.exprSpans) {
+            cuts.push_back(std::clamp(e.start, start, end));
+            cuts.push_back(std::clamp(e.end, start, end));
+        }
+        for (const Span &hs : plan.hidden) {
+            cuts.push_back(hs.first);
+            cuts.push_back(hs.second);
+        }
+        std::sort(cuts.begin(), cuts.end());
+        cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+        std::vector<Segment> segments;
+        for (size_t k = 0; k + 1 < cuts.size(); ++k) {
+            const int a = cuts[k];
+            const int b = cuts[k + 1];
+            if (b <= a || coversFrame(plan.hidden, a)) {
+                continue;
+            }
+            const QString e = plan.exprAt(a);
+            if (!segments.empty() && segments.back().b == a && segments.back().expression == e) {
+                segments.back().b = b;
+            } else {
+                segments.push_back({a, b, e});
+            }
+        }
+        int baseClip = -1;
+        int baseClips = 0;
+        for (const Segment &seg : segments) {
+            int clip = -1;
+            const QString closedPath = plan.partsOf(seg.expression).value(QStringLiteral("closed"));
+            if (!placeImage(tl, binIds.value(closedPath), plan.baseTrack, seg.a, seg.b - seg.a, clip, error)) {
+                return ToolResult::fail(Code::Failed, error);
+            }
+            if (baseClip < 0) {
+                baseClip = clip;
+            }
+            ++baseClips;
+            const int clipIn = tl->getClipIn(clip);
+            if (!setTransform(tl, clip, rectKeyframes(plan.geometry, bounce, seg.a, seg.b - seg.a, clipIn), error)) {
+                return ToolResult::fail(Code::Failed, error);
+            }
+            // 話していない間は暗くする（任意）。話している区間（行の音声の区間）の外が暗い
+            if (options.dimInactive) {
+                auto levelAt = [&](int t) { return coversFrame(speaking, t) ? QStringLiteral("1") : dimText; };
+                QMap<int, QString> levels;
+                levels.insert(seg.a, levelAt(seg.a));
+                for (const auto &s : speaking) {
+                    for (int x : {s.first, s.second}) {
+                        if (x > seg.a && x < seg.b) {
+                            levels.insert(x, levelAt(x));
+                        }
+                    }
                 }
-            }
-            // 全部のキーを離散（「|=」。次のキーまで値を保つ）にする。最初のキーだけ線形（「=」）だと、
-            // 最初のキー（暗い）から最初の話し始め（明るい）までが線形に補間されて、話していない間にだんだん明るくなる
-            QStringList parts;
-            for (auto it = levels.constBegin(); it != levels.constEnd(); ++it) {
-                parts << QStringLiteral("%1|=%2").arg(baseIn + it.key() - start).arg(it.value());
-            }
-            auto effect = appendEffect(tl->getClipEffectStackModel(baseClip), QStringLiteral("brightness"));
-            if (!effect || !setParam(effect, QStringLiteral("level"), parts.join(QLatin1Char(';')))) {
-                return ToolResult::fail(Code::Failed, QStringLiteral("立ち絵に明るさ（brightness）のエフェクトを付けられませんでした"));
+                // 全部のキーを離散（「|=」。次のキーまで値を保つ）にする。最初のキーだけ線形（「=」）だと、
+                // 最初のキー（暗い）から最初の話し始め（明るい）までが線形に補間されて、話していない間にだんだん明るくなる
+                QStringList parts;
+                for (auto it = levels.constBegin(); it != levels.constEnd(); ++it) {
+                    parts << QStringLiteral("%1|=%2").arg(clipIn + it.key() - seg.a).arg(it.value());
+                }
+                auto effect = appendEffect(tl->getClipEffectStackModel(clip), QStringLiteral("brightness"));
+                if (!effect || !setParam(effect, QStringLiteral("level"), parts.join(QLatin1Char(';')))) {
+                    return ToolResult::fail(Code::Failed, QStringLiteral("立ち絵に明るさ（brightness）のエフェクトを付けられませんでした"));
+                }
             }
         }
 
-        // 口パク（口を開ける間だけ重ねる）
-        std::vector<Interval> mouths;
+        // 口パク（口を開ける間だけ重ねる）。立ち絵を出さない区間は置かない
+        std::vector<Interval> rawMouths;
         for (const PlacedLine *line : plan.lines) {
-            mouthIntervals(*line, spec, fps, mouths);
+            const QString e = plan.exprAt(line->startFrame);
+            mouthIntervals(*line, plan.partsOf(e), e, fps, rawMouths);
+        }
+        std::vector<Interval> mouths;
+        for (const Interval &iv : rawMouths) {
+            for (const Span &sp : subtractSpans({{iv.start, iv.end}}, plan.hidden)) {
+                Interval c = iv;
+                c.start = sp.first;
+                c.end = sp.second;
+                mouths.push_back(c);
+            }
         }
         std::sort(mouths.begin(), mouths.end(), [](const Interval &a, const Interval &b) { return a.start < b.start; });
         int mouthClips = 0;
         for (const Interval &iv : mouths) {
             int clip = -1;
-            if (!placeImage(tl, binIds.value(spec.parts.value(iv.part)), plan.mouthTrack, iv.start, iv.end - iv.start, clip, error)) {
+            if (!placeImage(tl, binIds.value(plan.partsOf(iv.expression).value(iv.part)), plan.mouthTrack, iv.start, iv.end - iv.start, clip, error)) {
                 return ToolResult::fail(Code::Failed, error);
             }
             if (!setTransform(tl, clip, rectKeyframes(plan.geometry, bounce, iv.start, iv.end - iv.start, tl->getClipIn(clip)), error)) {
@@ -583,10 +897,10 @@ ToolResult buildPortraits(const QList<PlacedLine> &lines, const QMap<QString, QS
             ++mouthClips;
         }
 
-        // 目パチ（口を閉じた絵で目を閉じた差分）。口パクのクリップと重ならない所に置く
+        // 目パチ（口を閉じた絵で目を閉じた差分）。口パクのクリップと重ならない所に置く。
+        // 表情の間は、その表情の blink を使い、無ければ目パチを置かない（顔が変わってしまうため）
         int blinkClips = 0;
-        if (spec.parts.contains(QStringLiteral("blink")) && options.blinkInterval > 0.0 && options.blinkFrames > 0) {
-            const QString blinkBin = binIds.value(spec.parts.value(QStringLiteral("blink")));
+        if (options.blinkInterval > 0.0 && options.blinkFrames > 0) {
             double cursor = double(start) / fps + options.blinkInterval * 0.5;
             int index = 0;
             while (true) {
@@ -614,10 +928,16 @@ ToolResult buildPortraits(const QList<PlacedLine> &lines, const QMap<QString, QS
                     }
                 }
                 const int b = a + options.blinkFrames;
+                const QString blinkExpression = plan.exprAt(a);
+                const QString blinkPath = plan.partsOf(blinkExpression).value(QStringLiteral("blink"));
+                // 立ち絵を出さない区間・表情の切り替わりをまたぐ所には置かない
+                if (touchesSpan(plan.hidden, a, b) || plan.exprAt(b - 1) != blinkExpression) {
+                    overlap = true;
+                }
                 const int speakingState = isSpeaking(a, b);
-                if (!overlap && b <= start + total && (!options.dimInactive || speakingState >= 0)) {
+                if (!blinkPath.isEmpty() && !overlap && b <= start + total && (!options.dimInactive || speakingState >= 0)) {
                     int clip = -1;
-                    if (!placeImage(tl, blinkBin, plan.mouthTrack, a, options.blinkFrames, clip, error)) {
+                    if (!placeImage(tl, binIds.value(blinkPath), plan.mouthTrack, a, options.blinkFrames, clip, error)) {
                         return ToolResult::fail(Code::Failed, error);
                     }
                     if (!setTransform(tl, clip, rectKeyframes(plan.geometry, bounce, a, options.blinkFrames, tl->getClipIn(clip)), error)) {
@@ -641,15 +961,22 @@ ToolResult buildPortraits(const QList<PlacedLine> &lines, const QMap<QString, QS
         s.insert(QStringLiteral("base_track_id"), plan.baseTrack);
         s.insert(QStringLiteral("mouth_track_id"), plan.mouthTrack);
         s.insert(QStringLiteral("base_clip_id"), baseClip);
+        s.insert(QStringLiteral("base_clips"), baseClips);
         s.insert(QStringLiteral("mouth_clips"), mouthClips);
         s.insert(QStringLiteral("blink_clips"), blinkClips);
         s.insert(QStringLiteral("bounces"), int(bounce.starts.size()));
+        s.insert(QStringLiteral("expression_spans"), int(plan.exprSpans.size()));
+        s.insert(QStringLiteral("hidden_spans"), int(plan.hidden.size()));
         s.insert(QStringLiteral("rect"), QStringLiteral("%1,%2 %3x%4").arg(plan.geometry.x).arg(plan.geometry.y).arg(plan.geometry.w).arg(plan.geometry.h));
         summary.append(s);
     }
     info.insert(QStringLiteral("portraits"), summary);
     info.insert(QStringLiteral("bounce_frames"), bounceTemplate.length);
     info.insert(QStringLiteral("bounce_height_px"), bounceTemplate.height);
+    if (!unknownExpressions.isEmpty()) {
+        // 登録が無い表情は、エラーにせず既定の絵のままにした（AI が気付けるよう返す）
+        info.insert(QStringLiteral("unknown_expressions"), QJsonArray::fromStringList(unknownExpressions));
+    }
     return ToolResult::ok(info);
 }
 
@@ -660,12 +987,17 @@ void registerPortraitTools(ToolRegistry &registry)
     d.name = QStringLiteral("portrait_register");
     d.description = QStringLiteral(
         "解説動画の立ち絵（キャラクターの差分の画像）をプロジェクトに登録する。登録しておくと、tts_script の portraits: true で、話者ごとに立ち絵を画面の"
-        "下の左右へ置き、話している間は口パク・話し始めに跳ねさせ、目パチを付ける。差分は、closed（口を閉じた絵）と open（口を開けた絵）が必須で、"
+        "下の左右へ置き、話している間は口パク・話し始めに跳ね、目パチを付ける。差分は、closed（口を閉じた絵）と open（口を開けた絵）が必須で、"
         "a i u e o（母音ごとの口）と blink（口を閉じて目を閉じた絵）は任意。全差分は同じ大きさ・同じ位置合わせの透過 PNG にする。素材は "
         "video-assets/characters/ に"
-        "ある。dir にフォルダを渡すと、closed.png・open.png・a.png … blink.png を拾う");
+        "ある。dir にフォルダを渡すと、closed.png・open.png・a.png … blink.png を拾う。"
+        "expression（表情名。例: 驚き）を付けると、登録済みの立ち絵の「表情」の差分として登録する（先に expression なしで既定の差分を登録しておく。"
+        "表情ごとに closed と open が必須で、a i u e o・blink は任意。blink の無い表情の間は目パチを置かない）。"
+        "tts_script の行の expression にこの名前を書くと、その行の頭から次の行の頭まで、その表情の絵になる。登録の無い表情名は既定の絵のまま");
     d.inputSchema = object(
         {{QStringLiteral("name"), str(QStringLiteral("キャラクター名（話者のキャラクター名と同じ。例: ずんだもん・四国めたん）"))},
+         {QStringLiteral("expression"),
+          str(QStringLiteral("表情名。指定すると、登録済みの立ち絵の表情の差分として登録する（position・height_ratio は既存のまま）。省略は既定の差分"))},
          {QStringLiteral("dir"), str(QStringLiteral("差分の PNG が入ったフォルダ（絶対パス）。個別のパスを渡した差分はそちらが優先"))},
          {QStringLiteral("closed"), str(QStringLiteral("口を閉じた絵（絶対パス）"))},
          {QStringLiteral("open"), str(QStringLiteral("口を開けた絵（母音ごとの絵が無い時に使う）"))},

@@ -334,6 +334,17 @@ struct LineIn
     VoiceParams params;
     double pause{-1}; // この行の後の間（秒）。負なら既定の決まり
     int trackId{-1};
+    QString expression;      // 立ち絵の表情名（空は既定の絵）
+    double bounceScale{1.0}; // 話し始めの跳ねの倍率（1 が既定、0 は跳ねない、負は沈む）
+    int portrait{0};         // 立ち絵の出し入れ: 0 指定なし / 1 この行の間は出さない / 2 この行の間は出す
+};
+
+/** 台本の立ち絵の出し入れ（行をまたぐ区間）。beforeLine 行目（0 始まり）の頭から効く。行数と同じなら最後の行の終わり */
+struct PortraitEventIn
+{
+    int beforeLine{0};
+    QString character; // 空なら全員
+    bool hide{true};
 };
 
 struct LineOut
@@ -369,6 +380,7 @@ struct Options
     QJsonValue subtitleColors;
     bool portraits{false};
     PortraitOptions portrait;
+    QList<PortraitEventIn> portraitEvents;
     QString undoTitle{QStringLiteral("読み上げの台本を並べる")};
 };
 
@@ -880,10 +892,23 @@ ToolResult applyScript(const std::shared_ptr<Job> &job)
             p.startFrame = out.startFrame;
             p.endFrame = out.startFrame + out.frames;
             p.timeline = out.timeline;
+            const LineIn &lineIn = job->in.at(int(placed.size()));
+            p.expression = lineIn.expression;
+            p.bounceScale = lineIn.bounceScale;
+            p.portrait = lineIn.portrait;
             placed.append(p);
         }
+        // 出し入れの指示を、行の番号からタイムラインのフレームへ変える
+        PortraitOptions portraitOptions = opts.portrait;
+        for (const PortraitEventIn &e : std::as_const(opts.portraitEvents)) {
+            PortraitEvent ev;
+            ev.character = e.character;
+            ev.hide = e.hide;
+            ev.frame = e.beforeLine < job->out.size() ? job->out.at(e.beforeLine).startFrame : placed.last().endFrame;
+            portraitOptions.events.append(ev);
+        }
         QJsonObject portraitInfo;
-        const ToolResult pr = buildPortraits(placed, job->imported->binIds, opts.portrait, portraitInfo);
+        const ToolResult pr = buildPortraits(placed, job->imported->binIds, portraitOptions, portraitInfo);
         if (pr.isError) {
             return pr;
         }
@@ -957,8 +982,10 @@ void importPhase(const std::shared_ptr<Job> &job)
     }
     if (job->opts.portraits) {
         const auto portraits = loadPortraits();
-        for (const LineOut &out : std::as_const(job->out)) {
-            const QStringList parts = portraitFiles(portraits.value(out.character));
+        for (int i = 0; i < job->out.size(); ++i) {
+            const LineOut &out = job->out.at(i);
+            // 行で使う表情の絵も読み込む（登録の無い表情は portraitFiles が無視する）
+            const QStringList parts = portraitFiles(portraits.value(out.character), QStringList{job->in.at(i).expression});
             for (const QString &p : parts) {
                 if (!files.contains(p)) {
                     files << p;
@@ -1049,6 +1076,23 @@ void startJob(const std::shared_ptr<Job> &job)
                     return;
                 }
             }
+            // portrait_events の character は、台本に登場するキャラクター名にする（誤字で黙って効かなくならないように）
+            if (job->opts.portraits) {
+                QStringList names;
+                for (const LineOut &out : std::as_const(job->out)) {
+                    if (!names.contains(out.character)) {
+                        names << out.character;
+                    }
+                }
+                for (const PortraitEventIn &e : std::as_const(job->opts.portraitEvents)) {
+                    if (!e.character.isEmpty() && !names.contains(e.character)) {
+                        failJob(job, Code::BadArgument,
+                                QStringLiteral("portrait_events の character「%1」は、台本に登場しません（登場: %2）")
+                                    .arg(e.character, names.join(QStringLiteral("・"))));
+                        return;
+                    }
+                }
+            }
             synthNext(job, 0);
         });
     });
@@ -1130,6 +1174,118 @@ int waitSeconds(const QJsonObject &args)
     return std::clamp(argInt(args, QStringLiteral("wait_seconds"), MaxWaitSeconds), 0, MaxWaitSeconds);
 }
 
+// ---- 立ち絵の行ごとの指定（表情・跳ね・出し入れ） ----
+
+/** 跳ねの倍率。"big"（大）= 1.8、"normal"（既定）= 1、"sink"（沈む）= -0.7（下へ動く）、"none"（なし）= 0。数値は倍率そのもの（-3〜3） */
+bool parseBounce(const QJsonValue &v, double &scale, QString &error)
+{
+    if (v.isUndefined() || v.isNull()) {
+        return true;
+    }
+    if (v.isDouble()) {
+        const double d = v.toDouble();
+        if (d < -3.0 || d > 3.0) {
+            error = QStringLiteral("bounce の数値（倍率）は -3 から 3 の間にしてください");
+            return false;
+        }
+        scale = d;
+        return true;
+    }
+    if (v.isString()) {
+        const QString s = v.toString().trimmed().toLower();
+        if (s.isEmpty() || s == QLatin1String("normal") || s == QLatin1String("default") || s == QLatin1String("普通") || s == QLatin1String("既定")) {
+            scale = 1.0;
+            return true;
+        }
+        if (s == QLatin1String("big") || s == QLatin1String("large") || s == QLatin1String("大")) {
+            scale = 1.8;
+            return true;
+        }
+        if (s == QLatin1String("sink") || s == QLatin1String("down") || s == QLatin1String("沈")) {
+            scale = -0.7;
+            return true;
+        }
+        if (s == QLatin1String("none") || s == QLatin1String("off") || s == QLatin1String("なし") || s == QLatin1String("無し")) {
+            scale = 0.0;
+            return true;
+        }
+    }
+    error = QStringLiteral("bounce は \"big\"（大きく跳ねる）・\"normal\"（既定）・\"sink\"（沈む）・\"none\"（跳ねない）か、倍率の数値にしてください");
+    return false;
+}
+
+/** 立ち絵の出し入れの語。hide / 隠す → true、show / 出す → false。それ以外は読めない */
+bool parseHideShow(const QString &text, bool &hide)
+{
+    const QString s = text.trimmed().toLower();
+    if (s == QLatin1String("hide") || s == QLatin1String("hidden") || s == QLatin1String("隠す")) {
+        hide = true;
+        return true;
+    }
+    if (s == QLatin1String("show") || s == QLatin1String("出す")) {
+        hide = false;
+        return true;
+    }
+    return false;
+}
+
+/** 行の expression・bounce・portrait を読む。error は「N 行目: 」を付ける前の文 */
+bool readPortraitLine(const QJsonObject &o, LineIn &in, QString &error)
+{
+    in.expression = o.value(QStringLiteral("expression")).toString().trimmed();
+    if (!parseBounce(o.value(QStringLiteral("bounce")), in.bounceScale, error)) {
+        return false;
+    }
+    const QString portrait = o.value(QStringLiteral("portrait")).toString();
+    if (!portrait.trimmed().isEmpty()) {
+        bool hide = true;
+        if (!parseHideShow(portrait, hide)) {
+            error = QStringLiteral("portrait は \"hide\"（この行の間は立ち絵を出さない）か \"show\"（出す）にしてください");
+            return false;
+        }
+        in.portrait = hide ? 1 : 2;
+    }
+    return true;
+}
+
+/** トップレベルの portrait_events（[{before_line, action, character?}]）を読む。lineCount は台本の行数 */
+bool readPortraitEvents(const QJsonValue &v, int lineCount, QList<PortraitEventIn> &out, ToolResult &fail)
+{
+    if (v.isUndefined() || v.isNull()) {
+        return true;
+    }
+    if (!v.isArray()) {
+        fail = ToolResult::fail(Code::BadArgument, QStringLiteral("portrait_events は [{before_line, action, character?}] の配列にしてください"));
+        return false;
+    }
+    const QJsonArray array = v.toArray();
+    for (int i = 0; i < array.size(); ++i) {
+        const QJsonObject o = array.at(i).toObject();
+        PortraitEventIn e;
+        if (!o.value(QStringLiteral("before_line")).isDouble()) {
+            fail = ToolResult::fail(
+                Code::BadArgument,
+                QStringLiteral("portrait_events の %1 件目: before_line（効き始める行。0 始まり。行数と同じなら最後の行の終わり）を指定してください")
+                    .arg(i + 1));
+            return false;
+        }
+        e.beforeLine = o.value(QStringLiteral("before_line")).toInt(-1);
+        if (e.beforeLine < 0 || e.beforeLine > lineCount) {
+            fail = ToolResult::fail(Code::BadArgument,
+                                    QStringLiteral("portrait_events の %1 件目: before_line は 0 から %2（行数）の間にしてください").arg(i + 1).arg(lineCount));
+            return false;
+        }
+        if (!parseHideShow(o.value(QStringLiteral("action")).toString(), e.hide)) {
+            fail = ToolResult::fail(Code::BadArgument,
+                                    QStringLiteral("portrait_events の %1 件目: action は \"hide\"（隠す）か \"show\"（出す）にしてください").arg(i + 1));
+            return false;
+        }
+        e.character = o.value(QStringLiteral("character")).toString().trimmed();
+        out.append(e);
+    }
+    return true;
+}
+
 // ---- tts_script ----
 
 void ttsScript(const QJsonObject &args, ToolReply reply)
@@ -1183,6 +1339,10 @@ void ttsScript(const QJsonObject &args, ToolReply reply)
         return;
     }
     opts.portrait.blinkFrames = std::clamp(argInt(args, QStringLiteral("blink_frames"), opts.portrait.blinkFrames), 1, 30);
+    if (!readPortraitEvents(args.value(QStringLiteral("portrait_events")), int(rawLines.size()), opts.portraitEvents, fail)) {
+        reply(fail);
+        return;
+    }
 
     QString dirError;
     const QString dir = ttsDirectory(dirError);
@@ -1211,6 +1371,11 @@ void ttsScript(const QJsonObject &args, ToolReply reply)
             in.pause = std::max(0.0, o.value(QStringLiteral("pause")).toDouble());
         }
         in.trackId = o.value(QStringLiteral("track_id")).isDouble() ? o.value(QStringLiteral("track_id")).toInt(-1) : -1;
+        QString portraitError;
+        if (!readPortraitLine(o, in, portraitError)) {
+            reply(ToolResult::fail(Code::BadArgument, QStringLiteral("%1 行目: %2").arg(i + 1).arg(portraitError)));
+            return;
+        }
         lines.append(in);
     }
     if (rejectIfBusy(reply)) {
@@ -1399,17 +1564,34 @@ void registerTtsTools(ToolRegistry &registry)
             "台本（行ごとに文・話者・間）を VOICEVOX で読み上げ、音声クリップを音声トラックへ順に並べる。1 回の呼び出しが undo 1 回。subtitles: true "
             "で同じ時刻に同じ文の字幕を付け、"
             "portraits: true で（portrait_register 済みの）立ち絵を画面の下の左右へ置いて、話している間は口パク・話し始めに跳ね・目パチを付ける。"
+            "立ち絵は行ごとに、expression（表情。portrait_register で登録）・bounce（跳ねの強さ "
+            "big/normal/sink/none）・portrait（hide/show。その行の間だけ隠す・出す）を"
+            "指定できる。行をまたぐ区間や台詞の無い間（章扉・大きな図）の出し入れは portrait_events（行の番号で指定）。どれも省略すれば従来どおり。"
             "行の間は、省略すると同じ話者が続く時 0.4 秒・話者が替わる時 0.55 秒・問いかけ（？で終わる行）の後 0.75 "
             "秒（解説動画の例。pause_same・pause_change・pause_question で変えられる）。"
             "台本は、話者のキャラクターの口調（tts_speakers の tone）を守って書くこと。長い処理なので、終わらなければ job_id を返す（tts_wait で待つ）");
-        QJsonObject lineProps =
-            merge(QJsonObject{{QStringLiteral("text"), str(QStringLiteral("読み上げる文"))},
-                              {QStringLiteral("speaker"), any(QStringLiteral("話者（id か名前）。省略は上位の speaker"))},
-                              {QStringLiteral("pause"), num(QStringLiteral("この行の後の間（秒）。省略は話者・問いかけで決まる既定"))},
-                              {QStringLiteral("subtitle"), str(QStringLiteral("字幕の文字。省略は text（読みを直した文を text にした時に、表記を分ける）"))},
-                              {QStringLiteral("track_id"),
-                               integer(QStringLiteral("この行を置く音声トラック。省略は speaker_tracks → 上位の track_id → 自動で作る「読み上げ」トラック"))}},
-                  voiceProps());
+        QJsonObject lineProps = merge(
+            QJsonObject{
+                {QStringLiteral("text"), str(QStringLiteral("読み上げる文"))},
+                {QStringLiteral("speaker"), any(QStringLiteral("話者（id か名前）。省略は上位の speaker"))},
+                {QStringLiteral("pause"), num(QStringLiteral("この行の後の間（秒）。省略は話者・問いかけで決まる既定"))},
+                {QStringLiteral("subtitle"), str(QStringLiteral("字幕の文字。省略は text（読みを直した文を text にした時に、表記を分ける）"))},
+                {QStringLiteral("expression"),
+                 str(QStringLiteral(
+                     "立ち絵の表情名（portrait_register の expression で登録した名前）。この行の頭から次の行の頭まで、その表情の絵にする。"
+                     "省略・登録の無い名前は既定の絵のまま（portraits: true の時だけ効く。登録の無い名前は結果の portrait.unknown_expressions に出る）"))},
+                {QStringLiteral("bounce"),
+                 any(QStringLiteral(
+                     "この行の話し始めの跳ね。\"big\"（大きく跳ねる。既定の 1.8 倍）・\"normal\"（既定）・\"sink\"（沈む）・\"none\"（跳ねない）、"
+                     "または倍率の数値（-3〜3。負は沈む）。portraits: true の時だけ効く"))},
+                {QStringLiteral("portrait"),
+                 enumStr(
+                     {QStringLiteral("hide"), QStringLiteral("show")},
+                     QStringLiteral("hide: この行の間は、この話者の立ち絵を出さない（口パク・目パチも置かない）。show: portrait_events の hide の区間の中でも、"
+                                    "この行の間は出す。省略は指定なし。行をまたぐ区間・台詞の無い間（章扉など）は portrait_events で指定する"))},
+                {QStringLiteral("track_id"),
+                 integer(QStringLiteral("この行を置く音声トラック。省略は speaker_tracks → 上位の track_id → 自動で作る「読み上げ」トラック"))}},
+            voiceProps());
         d.inputSchema = object(
             merge(
                 QJsonObject{
@@ -1430,7 +1612,15 @@ void registerTtsTools(ToolRegistry &registry)
                     {QStringLiteral("portraits"), boolean(QStringLiteral("true なら立ち絵（portrait_register 済み）を置き、口パク・跳ね・目パチを付ける"))},
                     {QStringLiteral("portrait_tracks"),
                      any(QStringLiteral("キャラクター名 → {base: 絵のトラック, mouth: 口パクのトラック}（映像トラックの track_id）。省略は自動で作る"))},
-                    {QStringLiteral("bounce_height"), num(QStringLiteral("話し始めに跳ねる高さ（画面の高さに対する割合）。省略は 0.02（仮の値）"))},
+                    {QStringLiteral("portrait_events"),
+                     any(QStringLiteral(
+                         "立ち絵の出し入れ（行をまたぐ区間）。[{before_line, action, character?}]。before_line は効き始める行（0 始まり。その行の頭から。"
+                         "行数と同じなら最後の行の終わり）、action は \"hide\"（隠す）か \"show\"（出す）、character "
+                         "を省くと全員（章扉・大きな図の間に両方を隠す時）。"
+                         "hide から次の "
+                         "show（無ければ最後）まで、その立ち絵のクリップを置かない。時刻は台本の行から決まるので、音声の長さが変わっても追従する"))},
+                    {QStringLiteral("bounce_height"),
+                     num(QStringLiteral("話し始めに跳ねる高さ（画面の高さに対する割合。行の bounce の倍率の基準）。省略は 0.02（仮の値）"))},
                     {QStringLiteral("bounce_seconds"), num(QStringLiteral("跳ねる長さ（秒）。省略は 0.2（仮の値）"))},
                     {QStringLiteral("blink_interval"), num(QStringLiteral("目パチの間隔（秒）。省略は 4（仮の値）。0 で目パチなし"))},
                     {QStringLiteral("blink_frames"), integer(QStringLiteral("目を閉じるフレーム数。省略は 3（仮の値）"))},
