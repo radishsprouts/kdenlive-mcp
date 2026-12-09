@@ -13,6 +13,7 @@
  * - 文字起こしは whisper.cpp の Vulkan 版（GPU）だけを使う。GPU で動いていないと分かったら、その場で止めて理由を返す
  */
 
+#include "beats.h"
 #include "toolcore.h"
 
 #include "bin/projectclip.h"
@@ -30,6 +31,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSet>
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
@@ -255,6 +257,11 @@ struct Job
     double truePeak{-1000};
     bool haveIntegrated{false};
     bool haveTruePeak{false};
+    // beats
+    std::shared_ptr<BeatDetector> beat;
+    QByteArray beatPending;
+    bool timelineAlign{false};
+    QString binId;
     // transcribe
     QString wavPath;
     QString whisperPrefix;
@@ -324,8 +331,8 @@ QJsonObject shapeResult(const QJsonObject &full, int limit)
     QJsonObject out = full;
     bool truncated = false;
     bool segmentsCut = false;
-    const QStringList keys = {QStringLiteral("ranges"),   QStringLiteral("speech"),           QStringLiteral("scenes"),
-                              QStringLiteral("segments"), QStringLiteral("short_term_peaks"), QStringLiteral("words")};
+    const QStringList keys = {QStringLiteral("ranges"),           QStringLiteral("speech"), QStringLiteral("scenes"), QStringLiteral("segments"),
+                              QStringLiteral("short_term_peaks"), QStringLiteral("words"),  QStringLiteral("beats"),  QStringLiteral("downbeats")};
     for (const QString &key : keys) {
         const QJsonArray array = out.value(key).toArray();
         const int cap = key == QLatin1String("words") ? limit * 10 : limit;
@@ -388,7 +395,14 @@ ToolResult jobResult(const Job &job, int limit)
 {
     QJsonObject info = jobInfo(job);
     if (job.state == QLatin1String("finished")) {
-        QJsonObject data = shapeResult(job.result, limit);
+        QJsonObject full = job.result;
+        if (job.kind == QLatin1String("analyze_beats") && job.timelineAlign) {
+            QString error;
+            if (!addBeatTimelineAlignment(full, job.path, job.binId, error)) {
+                return ToolResult::fail(Code::Failed, error, info);
+            }
+        }
+        QJsonObject data = shapeResult(full, limit);
         for (auto it = info.begin(); it != info.end(); ++it) {
             data.insert(it.key(), it.value());
         }
@@ -752,6 +766,9 @@ bool normalizeParams(const QString &kind, const QJsonObject &args, QJsonObject &
     }
     if (kind == QLatin1String("analyze_loudness")) {
         return num(QStringLiteral("peaks"), 10, 1, 200, true) && num(QStringLiteral("peak_window"), 10, 1, 600);
+    }
+    if (kind == QLatin1String("analyze_beats")) {
+        return true; // 引数なし（timeline は結果の後処理で、キャッシュの鍵に入れない）
     }
     if (kind == QLatin1String("transcribe")) {
         const QString language = argString(args, QStringLiteral("language")).trimmed();
@@ -1203,6 +1220,7 @@ void finishTranscribe(const std::shared_ptr<Job> &job)
     r.insert(QStringLiteral("words"), words);
     r.insert(QStringLiteral("srt"), srt);
     r.insert(QStringLiteral("srt_path"), srtPath);
+    r.insert(QStringLiteral("source_path"), job->path); // transcript_search が素材のパスから結果を探すのに使う
     r.insert(QStringLiteral("time_base"), QStringLiteral("素材ファイルの先頭からの秒（区間を指定しても、時刻は素材の時刻のまま）"));
     QJsonObject gpu;
     gpu.insert(QStringLiteral("backend"), QStringLiteral("Vulkan0"));
@@ -1248,6 +1266,102 @@ void startWhisper(const std::shared_ptr<Job> &job)
             }
             finishTranscribe(job);
         });
+}
+
+// ---- 拍の検出（aubio）----
+
+void startBeats(const std::shared_ptr<Job> &job)
+{
+    if (!BeatDetector::available()) {
+        finishJob(job, QStringLiteral("failed"), Code::NotReady, QStringLiteral("この Kdenlive は拍の検出（aubio）なしでビルドされています"));
+        return;
+    }
+    const QString ffmpeg = findMediaTool(KdenliveSettings::ffmpegpath(), QStringLiteral("ffmpeg"));
+    if (ffmpeg.isEmpty()) {
+        finishJob(job, QStringLiteral("failed"), Code::NotReady, QStringLiteral("ffmpeg が見つかりません。Kdenlive の設定（環境）でパスを確かめてください"));
+        return;
+    }
+    job->beat = std::make_shared<BeatDetector>();
+    if (!job->beat->valid()) {
+        finishJob(job, QStringLiteral("failed"), Code::Failed, QStringLiteral("拍の検出（aubio）を初期化できませんでした"));
+        return;
+    }
+    job->progress = 0;
+    job->phase = QStringLiteral("音を読んで拍を検出しています（aubio）");
+    job->logTail.clear();
+    QStringList args = {QStringLiteral("-hide_banner"), QStringLiteral("-nostdin"), QStringLiteral("-nostats"), QStringLiteral("-loglevel"),
+                        QStringLiteral("error")};
+    if (job->start > 0.0005) {
+        args << QStringLiteral("-ss") << QString::number(job->start, 'f', 3);
+    }
+    args << QStringLiteral("-t") << QString::number(job->end - job->start, 'f', 3) << QStringLiteral("-i") << job->path << QStringLiteral("-vn")
+         << QStringLiteral("-sn") << QStringLiteral("-dn") << QStringLiteral("-map") << QStringLiteral("0:a:0") << QStringLiteral("-ac") << QStringLiteral("1")
+         << QStringLiteral("-ar") << QString::number(BeatDetector::SampleRate) << QStringLiteral("-f") << QStringLiteral("f32le") << QStringLiteral("pipe:1");
+    auto *proc = new QProcess(qApp);
+    proc->setProcessChannelMode(QProcess::SeparateChannels);
+    lowerPriority(proc);
+    job->process = proc;
+    const auto consume = [job, proc]() {
+        job->beatPending.append(proc->readAllStandardOutput());
+        const int usable = int(job->beatPending.size() / int(sizeof(float))) * int(sizeof(float));
+        if (usable > 0 && job->running()) {
+            job->beat->feed(reinterpret_cast<const float *>(job->beatPending.constData()), usable / int(sizeof(float)));
+            job->beatPending.remove(0, usable);
+            const double span = job->end - job->start;
+            if (span > 0) {
+                job->progress = std::min(99.0, std::round(job->beat->processedSeconds() / span * 1000.0) / 10.0);
+            }
+        }
+    };
+    QObject::connect(proc, &QProcess::readyReadStandardOutput, qApp, consume);
+    QObject::connect(proc, &QProcess::readyReadStandardError, qApp, [job, proc]() { appendLog(job, QString::fromUtf8(proc->readAllStandardError())); });
+    QObject::connect(proc, &QProcess::errorOccurred, qApp, [job, proc, ffmpeg](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart) {
+            finishJob(job, QStringLiteral("failed"), Code::Failed, QStringLiteral("プロセスを起動できませんでした: %1").arg(ffmpeg));
+            proc->deleteLater();
+        }
+    });
+    QObject::connect(proc, &QProcess::finished, qApp, [job, proc, consume](int code, QProcess::ExitStatus status) {
+        consume();
+        appendLog(job, QString::fromUtf8(proc->readAllStandardError()));
+        proc->deleteLater();
+        if (!job->running()) {
+            return;
+        }
+        if (status != QProcess::NormalExit || code != 0) {
+            finishJob(job, QStringLiteral("failed"), Code::Failed,
+                      QStringLiteral("ffmpeg の音声の読み出しが失敗しました（終了コード %1）。\n%2").arg(code).arg(job->logTail.right(1200)));
+            return;
+        }
+        job->beat->finish();
+        QJsonArray beats;
+        for (double t : job->beat->beats()) {
+            beats.append(round3(job->start + t));
+        }
+        QJsonArray downbeats;
+        for (double t : job->beat->downbeats()) {
+            downbeats.append(round3(job->start + t));
+        }
+        QJsonObject r;
+        r.insert(QStringLiteral("bpm"), round3(job->beat->bpm()));
+        r.insert(QStringLiteral("beats"), beats);
+        r.insert(QStringLiteral("beat_count"), int(beats.size()));
+        r.insert(QStringLiteral("downbeats"), downbeats);
+        r.insert(QStringLiteral("downbeat_note"),
+                 QStringLiteral("aubio は小節の頭を出さないので、4 拍子と仮定し、拍ごとの音の強さが最大になる並びを小節の頭にしています"));
+        r.insert(QStringLiteral("engine"), QStringLiteral("aubio"));
+        r.insert(QStringLiteral("time_base"), QStringLiteral("素材ファイルの先頭からの秒（区間を指定しても、時刻は素材の時刻のまま）"));
+        r.insert(QStringLiteral("analyzed_start"), round3(job->start));
+        r.insert(QStringLiteral("analyzed_end"), round3(job->end));
+        r.insert(QStringLiteral("file_duration_seconds"), round3(job->fileDuration));
+        if (beats.isEmpty()) {
+            r.insert(QStringLiteral("note"), QStringLiteral("拍を検出できませんでした（拍の無い音、または短すぎる区間です）"));
+        }
+        job->result = r;
+        saveResult(job);
+        finishJob(job, QStringLiteral("finished"));
+    });
+    proc->start(ffmpeg, args);
 }
 
 void startTranscribe(const std::shared_ptr<Job> &job)
@@ -1345,6 +1459,13 @@ void runJob(const QString &kind, const QJsonObject &args, ToolReply reply)
             }
             if (usable) {
                 stored.remove(QStringLiteral("result_version"));
+                if (kind == QLatin1String("analyze_beats") && argBool(args, QStringLiteral("timeline"), false)) {
+                    QString alignError;
+                    if (!addBeatTimelineAlignment(stored, path, argString(args, QStringLiteral("bin_id")), alignError)) {
+                        reply(ToolResult::fail(Code::Failed, alignError));
+                        return;
+                    }
+                }
                 QJsonObject data = shapeResult(stored, limit);
                 data.insert(QStringLiteral("kind"), kind);
                 data.insert(QStringLiteral("state"), QStringLiteral("finished"));
@@ -1379,6 +1500,8 @@ void runJob(const QString &kind, const QJsonObject &args, ToolReply reply)
     job->params = params;
     job->cacheKey = key;
     job->cacheFile = cacheFile;
+    job->timelineAlign = kind == QLatin1String("analyze_beats") && argBool(args, QStringLiteral("timeline"), false);
+    job->binId = argString(args, QStringLiteral("bin_id"));
     job->phase = QStringLiteral("ファイルを調べています");
     job->timer.start();
     jobs().insert(job->id, job);
@@ -1419,6 +1542,8 @@ void runJob(const QString &kind, const QJsonObject &args, ToolReply reply)
         }
         if (job->kind == QLatin1String("transcribe")) {
             startTranscribe(job);
+        } else if (job->kind == QLatin1String("analyze_beats")) {
+            startBeats(job);
         } else {
             job->hwaccel = needsVideo;
             startFfmpegAnalysis(job);
@@ -1478,7 +1603,220 @@ QJsonObject mergeProps(QJsonObject a, const QJsonObject &b)
     return a;
 }
 
+// ---- transcript_search ----
+
+/** 文字起こしの結果（transcribe の result_path の JSON と同じ形）を読む。segments が無ければ空 */
+QJsonObject readTranscriptFile(const QString &file)
+{
+    QFile f(file);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    const QJsonObject json = QJsonDocument::fromJson(f.readAll()).object();
+    return json.contains(QStringLiteral("segments")) ? json : QJsonObject();
+}
+
+ToolResult toolTranscriptSearch(const QJsonObject &args)
+{
+    const QString queryText = argString(args, QStringLiteral("query"));
+    if (queryText.isEmpty()) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("query（探す言葉。正規表現）を指定してください"));
+    }
+    QRegularExpression regex(queryText, QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    if (!regex.isValid()) {
+        return ToolResult::fail(
+            Code::BadArgument,
+            QStringLiteral("query が正規表現として正しくありません: %1（%2 文字目）").arg(regex.errorString()).arg(regex.patternErrorOffset()));
+    }
+    const double contextSeconds =
+        std::clamp(args.contains(QStringLiteral("context_seconds")) ? args.value(QStringLiteral("context_seconds")).toDouble() : 0.0, 0.0, 120.0);
+    const int limit = std::clamp(argInt(args, QStringLiteral("limit"), 50), 1, 1000);
+    double from = 0;
+    double to = -1;
+    QString error;
+    if (!readRange(args, from, to, error)) {
+        return ToolResult::fail(Code::BadArgument, error);
+    }
+
+    // 文字起こしの結果を集める（複数の区間を別々に文字起こししていれば、全部を合わせる）
+    QList<QJsonObject> transcripts;
+    QStringList sources;
+    const QString jobId = argString(args, QStringLiteral("job_id"));
+    const QString pathArg = argString(args, QStringLiteral("path"));
+    if (jobId.isEmpty() == pathArg.isEmpty()) {
+        return ToolResult::fail(Code::BadArgument, QStringLiteral("job_id か path のどちらか 1 つを指定してください"));
+    }
+    if (!jobId.isEmpty()) {
+        const auto it = jobs().constFind(jobId);
+        if (it == jobs().constEnd()) {
+            return ToolResult::fail(
+                Code::NotFound,
+                QStringLiteral("job_id=%1 の解析がありません（古いジョブは忘れられます。transcribe の result_path か素材の path を使ってください）")
+                    .arg(jobId));
+        }
+        const Job &job = *it.value();
+        if (job.kind != QLatin1String("transcribe")) {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("job_id=%1 は文字起こし（transcribe）ではありません（%2）").arg(jobId, job.kind));
+        }
+        if (job.state != QLatin1String("finished")) {
+            return ToolResult::fail(Code::NotReady,
+                                    QStringLiteral("その文字起こしはまだ終わっていません（状態: %1）。transcribe_wait で待ってください").arg(job.state));
+        }
+        transcripts << job.result;
+        sources << job.cacheFile;
+    } else if (pathArg.endsWith(QLatin1String(".json"), Qt::CaseInsensitive)) {
+        const QJsonObject json = readTranscriptFile(pathArg);
+        if (json.isEmpty()) {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("文字起こしの結果（segments を持つ JSON）として読めません: %1").arg(pathArg));
+        }
+        transcripts << json;
+        sources << pathArg;
+    } else {
+        // 素材のパス。解析の結果の置き場（キャッシュ）から、その素材の文字起こしを探す
+        ToolResult fail;
+        QString media;
+        if (!resolveSourcePath(args, media, fail)) {
+            return fail;
+        }
+        const QString want = QDir::fromNativeSeparators(QFileInfo(media).absoluteFilePath()).toLower();
+        const QFileInfoList files = QDir(cacheDir()).entryInfoList({QStringLiteral("*.json")}, QDir::Files, QDir::Time);
+        for (const QFileInfo &fi : files) {
+            const QJsonObject json = readTranscriptFile(fi.absoluteFilePath());
+            if (json.isEmpty()) {
+                continue;
+            }
+            if (QDir::fromNativeSeparators(QFileInfo(json.value(QStringLiteral("source_path")).toString()).absoluteFilePath()).toLower() == want) {
+                transcripts << json;
+                sources << fi.absoluteFilePath();
+            }
+        }
+        if (transcripts.isEmpty()) {
+            return ToolResult::fail(
+                Code::NotFound,
+                QStringLiteral(
+                    "この素材の文字起こしの結果が見つかりません: %1。先に transcribe で文字起こしをしてください"
+                    "（この機能を入れる前の結果は素材と結び付かないので、transcribe を refresh: true でやり直すか、result_path を path に指定してください）")
+                    .arg(media));
+        }
+    }
+
+    // 区間ごとの結果を合わせる（同じ区間・同じ文は 1 つにする）
+    struct Seg
+    {
+        double start;
+        double end;
+        QString text;
+    };
+    QList<Seg> segs;
+    QList<QJsonObject> words;
+    QSet<QString> seen;
+    for (const QJsonObject &t : std::as_const(transcripts)) {
+        for (const QJsonValue &v : t.value(QStringLiteral("segments")).toArray()) {
+            const QJsonObject o = v.toObject();
+            Seg seg{o.value(QStringLiteral("start")).toDouble(), o.value(QStringLiteral("end")).toDouble(), o.value(QStringLiteral("text")).toString()};
+            const QString key = QStringLiteral("%1|%2|%3").arg(seg.start).arg(seg.end).arg(seg.text);
+            if (seen.contains(key)) {
+                continue;
+            }
+            seen.insert(key);
+            segs << seg;
+        }
+        for (const QJsonValue &v : t.value(QStringLiteral("words")).toArray()) {
+            words << v.toObject();
+        }
+    }
+    std::sort(segs.begin(), segs.end(), [](const Seg &a, const Seg &b) { return a.start < b.start; });
+    std::sort(words.begin(), words.end(), [](const QJsonObject &a, const QJsonObject &b) {
+        return a.value(QStringLiteral("start")).toDouble() < b.value(QStringLiteral("start")).toDouble();
+    });
+
+    QJsonArray matches;
+    int total = 0;
+    for (int i = 0; i < segs.size(); ++i) {
+        const Seg &seg = segs.at(i);
+        if (seg.end < from || (to >= 0 && seg.start > to)) {
+            continue;
+        }
+        if (!regex.match(seg.text).hasMatch()) {
+            continue;
+        }
+        ++total;
+        if (matches.size() >= limit) {
+            continue;
+        }
+        QJsonObject m;
+        m.insert(QStringLiteral("start"), round3(seg.start));
+        m.insert(QStringLiteral("end"), round3(seg.end));
+        m.insert(QStringLiteral("text"), seg.text);
+        const auto m1 = regex.match(seg.text);
+        m.insert(QStringLiteral("matched"), m1.captured(0));
+        // 語（トークン）ごとの時刻。結果に語の時刻があれば、この区間の分を付ける
+        QJsonArray ws;
+        for (const QJsonObject &w : std::as_const(words)) {
+            const double ws0 = w.value(QStringLiteral("start")).toDouble();
+            if (ws0 >= seg.end) {
+                break;
+            }
+            if (w.value(QStringLiteral("end")).toDouble() > seg.start) {
+                ws.append(w);
+            }
+        }
+        if (!ws.isEmpty()) {
+            m.insert(QStringLiteral("words"), ws);
+        }
+        if (contextSeconds > 0) {
+            QString before;
+            QString after;
+            for (int j = i - 1; j >= 0 && seg.start - segs.at(j).end <= contextSeconds; --j) {
+                before.prepend(segs.at(j).text);
+            }
+            for (int j = i + 1; j < segs.size() && segs.at(j).start - seg.end <= contextSeconds; ++j) {
+                after.append(segs.at(j).text);
+            }
+            m.insert(QStringLiteral("context_before"), before);
+            m.insert(QStringLiteral("context_after"), after);
+        }
+        matches.append(m);
+    }
+    QJsonObject data;
+    data.insert(QStringLiteral("matches"), matches);
+    data.insert(QStringLiteral("count"), int(matches.size()));
+    data.insert(QStringLiteral("total_matches"), total);
+    data.insert(QStringLiteral("segments_searched"), int(segs.size()));
+    data.insert(QStringLiteral("sources"), QJsonArray::fromStringList(sources));
+    data.insert(QStringLiteral("time_base"), QStringLiteral("素材ファイルの先頭からの秒"));
+    if (total > matches.size()) {
+        data.insert(QStringLiteral("truncated"), true);
+    }
+    return ToolResult::ok(data, QStringLiteral("%1 件ヒット（%2 区間を検索）").arg(total).arg(segs.size()));
+}
+
 } // namespace
+
+bool resolveMediaPath(const QJsonObject &args, QString &path, ToolResult &fail)
+{
+    return resolveSourcePath(args, path, fail);
+}
+
+void probeMedia(const QString &path, std::function<void(const MediaProbeInfo &)> done)
+{
+    probeFile(path, [done](const ProbeInfo &info) {
+        MediaProbeInfo out;
+        out.ok = info.ok;
+        out.error = info.error;
+        out.duration = info.duration;
+        out.hasVideo = info.hasVideo;
+        out.hasAudio = info.hasAudio;
+        for (const QJsonValue &v : info.json.value(QStringLiteral("streams")).toArray()) {
+            const QJsonObject s = streamJson(v.toObject());
+            if (s.value(QStringLiteral("type")).toString() == QLatin1String("video") && out.displayWidth == 0 && info.hasVideo) {
+                out.displayWidth = s.value(QStringLiteral("display_width")).toInt();
+                out.displayHeight = s.value(QStringLiteral("display_height")).toInt();
+            }
+        }
+        done(out);
+    });
+}
 
 void runAnalysisJob(const QString &kind, const QJsonObject &args, ToolReply reply)
 {
@@ -1506,6 +1844,27 @@ void registerAnalysisTools(ToolRegistry &registry)
         d.readOnly = true;
         d.needsProject = false;
         d.async = toolMediaProbe;
+        registry.add(std::move(d));
+    }
+    {
+        ToolDef d;
+        d.name = QStringLiteral("analyze_beats");
+        d.description =
+            QStringLiteral(
+                "素材の音から拍を検出する（aubio）。{bpm, beats（拍の秒）, downbeats（小節の頭の秒。4 拍子と仮定し、拍ごとの音の強さが最大になる並びを選ぶ）} "
+                "を返す。"
+                "時刻は素材ファイルの秒。BGM の拍に映像の切れ目を合わせる時に使う。"
+                "timeline: true なら、その素材を使っているタイムラインのクリップの位置・速度で拍をタイムラインの秒へ写し、"
+                "音楽以外の全クリップの切れ目（先頭と末尾）ごとに、最近傍の拍とのずれ（timeline.cuts[].offset_seconds。正なら拍より後）と平均のずれを返す。") +
+            commonNote;
+        d.inputSchema = object(mergeProps(
+            sourceProps(),
+            {{QStringLiteral("timeline"), boolean(QStringLiteral("true なら、タイムラインのクリップの切れ目ごとに最近傍の拍とのずれ（秒）を timeline に足す。"
+                                                                 "素材はビンに入れて bin_id か path で指定する。この指定は結果のキャッシュに影響しない"))}}));
+        d.readOnly = true;
+        d.sideEffects = true;
+        d.needsProject = false;
+        d.async = [](const QJsonObject &args, ToolReply reply) { runJob(QStringLiteral("analyze_beats"), args, reply); };
         registry.add(std::move(d));
     }
     {
@@ -1605,6 +1964,32 @@ void registerAnalysisTools(ToolRegistry &registry)
         d.readOnly = true;
         d.needsProject = false;
         d.async = toolAnalysisWait;
+        registry.add(std::move(d));
+    }
+    {
+        using namespace Schema;
+        ToolDef d;
+        d.name = QStringLiteral("transcript_search");
+        d.description = QStringLiteral("文字起こし（transcribe）の結果から、言葉を探して時刻を返す。長い録画のどこで何を言ったかを、全文を読まずに引ける。"
+                                       "job_id（transcribe の job_id）か path（文字起こしの result_path の "
+                                       "JSON、または素材のフルパス。素材なら、その素材の文字起こしを全部合わせて探す）の"
+                                       "どちらか 1 つを指定する。query は正規表現（大文字小文字は区別しない）。"
+                                       "返す matches[] は {start, end, text, matched, words（語ごとの時刻。結果にあれば）, context_before / "
+                                       "context_after（context_seconds を指定した時）}。"
+                                       "時刻は素材ファイルの秒。解析は走らせない（先に transcribe で文字起こししておく）。");
+        d.inputSchema =
+            object({{QStringLiteral("job_id"), str(QStringLiteral("終わった文字起こし（transcribe）の job_id。path とどちらか 1 つ"))},
+                    {QStringLiteral("path"), str(QStringLiteral("文字起こしの result_path（JSON）か、文字起こしをした素材のフルパス。job_id とどちらか 1 つ"))},
+                    {QStringLiteral("query"), str(QStringLiteral("探す言葉（正規表現。大文字小文字は区別しない）。例: 管理者|op"))},
+                    {QStringLiteral("start"), any(QStringLiteral("探す区間の始まり（素材ファイルの秒）。省略は先頭"))},
+                    {QStringLiteral("end"), any(QStringLiteral("探す区間の終わり（秒）。省略は最後まで"))},
+                    {QStringLiteral("context_seconds"),
+                     num(QStringLiteral("前後それぞれ何秒ぶんの文を context_before / context_after に付けるか。省略は 0（付けない）"))},
+                    {QStringLiteral("limit"), integer(QStringLiteral("返す最大件数 1〜1000。省略は 50。全件数は total_matches"))}},
+                   {QStringLiteral("query")});
+        d.readOnly = true;
+        d.needsProject = false;
+        d.sync = toolTranscriptSearch;
         registry.add(std::move(d));
     }
     {

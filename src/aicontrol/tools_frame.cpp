@@ -34,8 +34,10 @@
 #include <QImage>
 #include <QPainter>
 #include <QPixmap>
+#include <QProcess>
 #include <QTimer>
 #include <QUuid>
+#include <QVector>
 #include <QWidget>
 #include <algorithm>
 #include <cmath>
@@ -54,6 +56,11 @@ constexpr int MaxSheetFrames = 48;
 bool hasKey(const QJsonObject &args, const QString &key)
 {
     return args.contains(key) && !args.value(key).isNull();
+}
+
+double round3(double v)
+{
+    return std::round(v * 1000.0) / 1000.0;
 }
 
 int clampEdge(const QJsonObject &args)
@@ -210,6 +217,143 @@ bool startFrameJob(const QList<int> &frames, std::function<void(FrameJob &)> don
     return true;
 }
 
+// ---- コンタクトシートの共通部分（frame_preview の as_sheet・contact_sheet・contact_sheet の path 指定が使う） ----
+
+/** 一覧の並びと保存先 */
+struct SheetLayout
+{
+    int count{12};
+    int columns{4};
+    int rows{3};
+    bool labels{true};
+    QString output; // 空は一時フォルダ
+    bool toFile{false};
+};
+
+/** columns・labels・output・overwrite を読む。コマの数 count は呼び出し側が決めて渡す */
+bool readSheetLayout(const QJsonObject &args, int count, SheetLayout &out, ToolResult &fail)
+{
+    out.count = count;
+    out.columns = std::min(std::clamp(argInt(args, QStringLiteral("columns"), 4), 1, 12), std::max(1, count));
+    out.rows = (count + out.columns - 1) / out.columns;
+    out.labels = argBool(args, QStringLiteral("labels"), true);
+    // 保存先（省略は一時フォルダ）。frame_export の output / overwrite と同じ決まり
+    out.output = argString(args, QStringLiteral("output"));
+    out.toFile = !out.output.trimmed().isEmpty();
+    if (out.toFile) {
+        if (QFileInfo(out.output).isRelative()) {
+            fail = ToolResult::fail(Code::BadArgument, QStringLiteral("output は絶対パスで指定してください"));
+            return false;
+        }
+        const QString suffix = QFileInfo(out.output).suffix().toLower();
+        if (suffix != QLatin1String("png") && suffix != QLatin1String("jpg") && suffix != QLatin1String("jpeg")) {
+            fail = ToolResult::fail(Code::BadArgument, QStringLiteral("output の拡張子は .png か .jpg にしてください"));
+            return false;
+        }
+        if (QFileInfo::exists(out.output) && !argBool(args, QStringLiteral("overwrite"), false)) {
+            fail = ToolResult::fail(Code::BadArgument,
+                                    QStringLiteral("書き出し先が既にあります: %1。上書きするなら overwrite: true にしてください").arg(out.output));
+            return false;
+        }
+    }
+    return true;
+}
+
+/** コマを格子に並べた 1 枚の画像にする。全体の長辺は MaxEdge まで。labelTexts は各コマの下に入れる文字（labels が false なら使わない） */
+QImage composeSheet(const QList<QImage> &images, const QStringList &labelTexts, const SheetLayout &layout)
+{
+    const QSize frameSize = images.first().size();
+    const double aspect = double(frameSize.width()) / std::max(1, frameSize.height());
+    // 全体の長辺が 960 を超えないよう、セルの大きさを決める
+    int cellW = MaxEdge / layout.columns;
+    int cellH = int(std::lround(cellW / aspect));
+    if (cellH * layout.rows > MaxEdge) {
+        cellH = MaxEdge / layout.rows;
+        cellW = int(std::lround(cellH * aspect));
+    }
+    cellW = std::max(cellW, 16);
+    cellH = std::max(cellH, 16);
+    QImage sheet(cellW * layout.columns, cellH * layout.rows, QImage::Format_RGB32);
+    sheet.fill(QColor(24, 24, 24));
+    QPainter painter(&sheet);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    QFont font = painter.font();
+    font.setPixelSize(std::clamp(cellH / 8, 9, 22));
+    painter.setFont(font);
+    for (int i = 0; i < images.size(); ++i) {
+        const int col = i % layout.columns;
+        const int row = i / layout.columns;
+        const QRect cell(col * cellW, row * cellH, cellW, cellH);
+        const QImage scaled = images.at(i).scaled(cell.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        painter.drawImage(cell.topLeft(), scaled);
+        if (layout.labels && i < labelTexts.size()) {
+            const QRect band(cell.left(), cell.bottom() - font.pixelSize() - 5, cell.width(), font.pixelSize() + 6);
+            painter.fillRect(band, QColor(0, 0, 0, 170));
+            painter.setPen(Qt::white);
+            painter.drawText(band.adjusted(4, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft, labelTexts.at(i));
+        }
+    }
+    painter.end();
+    return sheet;
+}
+
+/** 一覧の画像を保存して返す。data には cells（と path の以外の付随の項目）を入れて渡す */
+void finishSheet(const QImage &sheet, QJsonObject data, const ImageFormat &fmt, const SheetLayout &layout, const QString &summaryHead, const ToolReply &reply)
+{
+    ToolResult result;
+    data.insert(QStringLiteral("count"), layout.count);
+    data.insert(QStringLiteral("columns"), layout.columns);
+    data.insert(QStringLiteral("rows"), layout.rows);
+    data.insert(QStringLiteral("width"), sheet.width());
+    data.insert(QStringLiteral("height"), sheet.height());
+    ImageFormat shown = fmt;
+    if (layout.toFile) {
+        // 拡張子が保存の形式を決める。返す画像も同じ形式にそろえる
+        const bool jpeg = QFileInfo(layout.output).suffix().compare(QLatin1String("png"), Qt::CaseInsensitive) != 0;
+        shown.format = jpeg ? QStringLiteral("jpeg") : QStringLiteral("png");
+        QDir().mkpath(QFileInfo(layout.output).absolutePath());
+        if (!sheet.save(layout.output, jpeg ? "JPEG" : "PNG", jpeg ? fmt.quality : -1)) {
+            reply(ToolResult::fail(Code::Failed, QStringLiteral("画像を書けませんでした: %1").arg(layout.output)));
+            return;
+        }
+        data.insert(QStringLiteral("path"), layout.output);
+        data.insert(QStringLiteral("size_bytes"), double(QFileInfo(layout.output).size()));
+    } else {
+        data.insert(QStringLiteral("path"), saveTemp(sheet, QStringLiteral("sheet"), 0, fmt.format, fmt.quality));
+    }
+    result.data = data;
+    result.extraContent.append(imageContent(sheet, shown.format, shown.quality));
+    result.summary = QStringLiteral("%1（%2 枚・%3 列 × %4 行・%5×%6）を描きました。左上から右へ、上から下の順です")
+                         .arg(summaryHead)
+                         .arg(layout.count)
+                         .arg(layout.columns)
+                         .arg(layout.rows)
+                         .arg(sheet.width())
+                         .arg(sheet.height());
+    reply(result);
+}
+
+/** プロジェクトのフレームから描いた一覧を返す */
+void finishFrameSheet(FrameJob &job, const ImageFormat &fmt, const SheetLayout &layout, const QString &summaryHead, const ToolReply &reply)
+{
+    QStringList texts;
+    QJsonArray list;
+    for (int i = 0; i < job.images.size(); ++i) {
+        texts << timecode(job.frames.at(i));
+        QJsonObject item;
+        item.insert(QStringLiteral("index"), i);
+        item.insert(QStringLiteral("row"), i / layout.columns);
+        item.insert(QStringLiteral("column"), i % layout.columns);
+        putTime(item, QStringLiteral("time"), job.frames.at(i));
+        item.insert(QStringLiteral("timecode"), timecode(job.frames.at(i)));
+        list.append(item);
+    }
+    const QImage sheet = composeSheet(job.images, texts, layout);
+    QJsonObject data;
+    data.insert(QStringLiteral("cells"), list);
+    finishSheet(sheet, data, fmt, layout, summaryHead, reply);
+}
+
 // ---- frame_preview ----
 
 void toolFramePreview(const QJsonObject &args, ToolReply reply)
@@ -221,6 +365,7 @@ void toolFramePreview(const QJsonObject &args, ToolReply reply)
         return;
     }
     const int maxEdge = clampEdge(args);
+    const bool asSheet = argBool(args, QStringLiteral("as_sheet"), false);
 
     QList<int> frames;
     const TimeArg single = readTime(args, QStringLiteral("position"));
@@ -255,11 +400,19 @@ void toolFramePreview(const QJsonObject &args, ToolReply reply)
                                QStringLiteral("position（秒）・position_frame・positions（秒の配列）・frames（フレームの配列）のどれかを指定してください")));
         return;
     }
-    if (frames.size() > MaxFramesPerCall) {
-        reply(
-            ToolResult::fail(Code::BadArgument, QStringLiteral("1 回に描けるのは %1 枚までです（%2 枚指定されました）。多い時は contact_sheet を使ってください")
-                                                    .arg(MaxFramesPerCall)
-                                                    .arg(frames.size())));
+    if (asSheet) {
+        // 8 枚を超えても、contact_sheet と同じ 1 枚の一覧にまとめて返す
+        if (frames.size() > MaxSheetFrames) {
+            reply(ToolResult::fail(Code::BadArgument,
+                                   QStringLiteral("as_sheet で 1 回に描けるのは %1 枚までです（%2 枚指定されました）").arg(MaxSheetFrames).arg(frames.size())));
+            return;
+        }
+    } else if (frames.size() > MaxFramesPerCall) {
+        reply(ToolResult::fail(
+            Code::BadArgument,
+            QStringLiteral("1 回に描けるのは %1 枚までです（%2 枚指定されました）。as_sheet: true で 1 枚の一覧にまとめるか、contact_sheet を使ってください")
+                .arg(MaxFramesPerCall)
+                .arg(frames.size())));
         return;
     }
     for (int f : frames) {
@@ -268,10 +421,19 @@ void toolFramePreview(const QJsonObject &args, ToolReply reply)
             return;
         }
     }
+    SheetLayout layout;
+    if (asSheet && !readSheetLayout(args, int(frames.size()), layout, fail)) {
+        reply(fail);
+        return;
+    }
 
     startFrameJob(
         frames,
-        [fmt, maxEdge, reply](FrameJob &job) {
+        [fmt, maxEdge, reply, asSheet, layout](FrameJob &job) {
+            if (asSheet) {
+                finishFrameSheet(job, fmt, layout, QStringLiteral("指定した時刻のフレームの一覧"), reply);
+                return;
+            }
             ToolResult result;
             QJsonArray list;
             for (int i = 0; i < job.images.size(); ++i) {
@@ -296,6 +458,260 @@ void toolFramePreview(const QJsonObject &args, ToolReply reply)
         reply);
 }
 
+// ---- contact_sheet（動画ファイルを指定する場合） ----
+
+/** 動画ファイルから 1 コマずつ取る作業。ffmpeg を別のプロセスで動かす（Kdenlive の画面は止まらない） */
+struct FileSheetJob
+{
+    QString ffmpeg;
+    QString path;
+    QList<double> times;
+    QVector<QImage> images;
+    int next{0};
+    int running{0};
+    int finished{0};
+    bool failed{false};
+    bool answered{false};
+    QString message;
+    std::function<void()> complete;
+    std::function<void(const ToolResult &)> fail;
+};
+
+constexpr int FileSheetParallel = 3;
+
+void pumpFileSheet(const std::shared_ptr<FileSheetJob> &job);
+
+void grabFileFrame(const std::shared_ptr<FileSheetJob> &job, int index, int attempt)
+{
+    auto *proc = new QProcess(qApp);
+    proc->setProcessChannelMode(QProcess::SeparateChannels);
+    // 終わりの近くで取れない時は、少し前へずらして 1 回だけやり直す
+    const double t = std::max(0.0, job->times.at(index) - attempt * 0.5);
+    QObject::connect(proc, &QProcess::errorOccurred, qApp, [job, proc](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart) {
+            job->failed = true;
+            job->message = QStringLiteral("ffmpeg を起動できませんでした: %1").arg(job->ffmpeg);
+            --job->running;
+            ++job->finished;
+            proc->deleteLater();
+            pumpFileSheet(job);
+        }
+    });
+    QObject::connect(proc, &QProcess::finished, qApp, [job, proc, index, attempt](int code, QProcess::ExitStatus status) {
+        const QByteArray out = proc->readAllStandardOutput();
+        const QString err = QString::fromUtf8(proc->readAllStandardError());
+        proc->deleteLater();
+        QImage image;
+        if (status == QProcess::NormalExit && code == 0) {
+            image.loadFromData(out, "PNG");
+        }
+        if (image.isNull() && attempt < 1 && !job->failed) {
+            grabFileFrame(job, index, attempt + 1);
+            return;
+        }
+        --job->running;
+        ++job->finished;
+        if (image.isNull()) {
+            job->failed = true;
+            job->message = QStringLiteral("%1 秒のコマを取れませんでした: %2").arg(job->times.at(index)).arg(err.left(400));
+        } else {
+            job->images[index] = image;
+        }
+        pumpFileSheet(job);
+    });
+    QTimer::singleShot(60000, proc, [proc]() {
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+        }
+    });
+    // -ss を入力の前に置く（先頭から読まずに近くのキーフレームへ飛ぶので、長い動画でも速い）
+    proc->start(job->ffmpeg, {QStringLiteral("-hide_banner"),
+                              QStringLiteral("-loglevel"),
+                              QStringLiteral("error"),
+                              QStringLiteral("-ss"),
+                              QString::number(t, 'f', 3),
+                              QStringLiteral("-i"),
+                              job->path,
+                              QStringLiteral("-frames:v"),
+                              QStringLiteral("1"),
+                              QStringLiteral("-an"),
+                              QStringLiteral("-sn"),
+                              QStringLiteral("-vf"),
+                              QStringLiteral("scale=%1:%1:force_original_aspect_ratio=decrease").arg(MaxEdge),
+                              QStringLiteral("-f"),
+                              QStringLiteral("image2pipe"),
+                              QStringLiteral("-c:v"),
+                              QStringLiteral("png"),
+                              QStringLiteral("-compression_level"),
+                              QStringLiteral("1"),
+                              QStringLiteral("pipe:1")});
+}
+
+void pumpFileSheet(const std::shared_ptr<FileSheetJob> &job)
+{
+    if (job->answered) {
+        return;
+    }
+    if (job->failed) {
+        if (job->running == 0) {
+            job->answered = true;
+            job->fail(ToolResult::fail(Code::Failed, job->message));
+        }
+        return;
+    }
+    while (job->running < FileSheetParallel && job->next < job->times.size()) {
+        ++job->running;
+        grabFileFrame(job, job->next++, 0);
+    }
+    if (job->finished == job->times.size()) {
+        job->answered = true;
+        job->complete();
+    }
+}
+
+/** 動画ファイル上の時刻（秒）。数値か "SS.s" / "MM:SS.s" / "HH:MM:SS.s"。省略は present=false */
+bool readFileSeconds(const QJsonObject &args, const QString &key, double &out, bool &present, ToolResult &fail)
+{
+    present = false;
+    if (!hasKey(args, key)) {
+        return true;
+    }
+    const QJsonValue v = args.value(key);
+    double seconds = 0;
+    if (v.isDouble()) {
+        seconds = v.toDouble();
+    } else if (v.isString()) {
+        const QStringList parts = v.toString().trimmed().split(QLatin1Char(':'));
+        bool ok = !parts.isEmpty() && parts.size() <= 3;
+        for (const QString &p : parts) {
+            bool one = false;
+            const double n = p.toDouble(&one);
+            if (!one || n < 0) {
+                ok = false;
+                break;
+            }
+            seconds = seconds * 60 + n;
+        }
+        if (!ok) {
+            fail = ToolResult::fail(Code::BadArgument,
+                                    QStringLiteral("%1 を時刻として読めません。秒の数値か \"MM:SS.s\" / \"HH:MM:SS.s\" にしてください").arg(key));
+            return false;
+        }
+    } else {
+        fail = ToolResult::fail(Code::BadArgument, QStringLiteral("%1 は秒の数値か \"HH:MM:SS.s\" にしてください").arg(key));
+        return false;
+    }
+    if (seconds < 0) {
+        fail = ToolResult::fail(Code::BadArgument, QStringLiteral("%1 は 0 以上にしてください").arg(key));
+        return false;
+    }
+    out = seconds;
+    present = true;
+    return true;
+}
+
+/** 動画ファイル上の時刻の見出し。1 時間未満は M:SS.s、以上は H:MM:SS.s */
+QString fileClock(double seconds)
+{
+    const int whole = int(seconds);
+    const int tenths = int((seconds - whole) * 10);
+    const int h = whole / 3600;
+    const int m = (whole / 60) % 60;
+    const int s = whole % 60;
+    if (h > 0) {
+        return QStringLiteral("%1:%2:%3.%4").arg(h).arg(m, 2, 10, QLatin1Char('0')).arg(s, 2, 10, QLatin1Char('0')).arg(tenths);
+    }
+    return QStringLiteral("%1:%2.%3").arg(m).arg(s, 2, 10, QLatin1Char('0')).arg(tenths);
+}
+
+void contactSheetFromFile(const QJsonObject &args, const ImageFormat &fmt, const ToolReply &reply)
+{
+    ToolResult fail;
+    for (const QString &key : {QStringLiteral("start_frame"), QStringLiteral("end_frame")}) {
+        if (hasKey(args, key)) {
+            reply(
+                ToolResult::fail(Code::BadArgument,
+                                 QStringLiteral("path・bin_id を指定する時は、%1 ではなく start・end（動画ファイル上の秒）で区間を指定してください").arg(key)));
+            return;
+        }
+    }
+    QString path;
+    if (!resolveMediaPath(args, path, fail)) {
+        reply(fail);
+        return;
+    }
+    double startSec = 0;
+    double endSec = 0;
+    bool hasStart = false;
+    bool hasEnd = false;
+    if (!readFileSeconds(args, QStringLiteral("start"), startSec, hasStart, fail) || !readFileSeconds(args, QStringLiteral("end"), endSec, hasEnd, fail)) {
+        reply(fail);
+        return;
+    }
+    const int count = std::clamp(argInt(args, QStringLiteral("count"), 12), 1, MaxSheetFrames);
+    SheetLayout layout;
+    if (!readSheetLayout(args, count, layout, fail)) {
+        reply(fail);
+        return;
+    }
+    const QString ffmpeg = findMediaTool(KdenliveSettings::ffmpegpath(), QStringLiteral("ffmpeg"));
+    if (ffmpeg.isEmpty()) {
+        reply(ToolResult::fail(Code::Failed, QStringLiteral("ffmpeg が見つかりません。Kdenlive の設定（環境）でパスを確かめてください")));
+        return;
+    }
+    probeMedia(path, [=](const MediaProbeInfo &info) {
+        if (!info.ok) {
+            reply(ToolResult::fail(Code::Failed, info.error));
+            return;
+        }
+        if (!info.hasVideo) {
+            reply(ToolResult::fail(Code::BadArgument, QStringLiteral("映像が無いファイルです（音声だけ）: %1").arg(path)));
+            return;
+        }
+        const double first = hasStart ? startSec : 0.0;
+        const double last = hasEnd ? endSec : info.duration;
+        if (first < 0 || last <= first || last > info.duration + 0.5) {
+            reply(ToolResult::fail(Code::BadArgument,
+                                   QStringLiteral("区間が不正です（start=%1, end=%2, ファイルの長さ %3 秒）。start < end で、長さの内側にしてください")
+                                       .arg(first)
+                                       .arg(last)
+                                       .arg(round3(info.duration))));
+            return;
+        }
+        auto job = std::make_shared<FileSheetJob>();
+        job->ffmpeg = ffmpeg;
+        job->path = path;
+        // 終わりちょうどにはコマが無いので、少し手前までを等間隔にする
+        const double lastTime = std::max(first, last - 0.1);
+        for (int i = 0; i < count; ++i) {
+            job->times.append(count == 1 ? (first + lastTime) / 2.0 : first + (lastTime - first) * i / (count - 1));
+        }
+        job->images.resize(count);
+        job->fail = [reply](const ToolResult &r) { reply(r); };
+        job->complete = [job, fmt, layout, path, reply]() {
+            QStringList texts;
+            QJsonArray list;
+            QList<QImage> images;
+            for (int i = 0; i < job->images.size(); ++i) {
+                images.append(job->images.at(i));
+                texts << fileClock(job->times.at(i));
+                QJsonObject item;
+                item.insert(QStringLiteral("index"), i);
+                item.insert(QStringLiteral("row"), i / layout.columns);
+                item.insert(QStringLiteral("column"), i % layout.columns);
+                item.insert(QStringLiteral("time"), round3(job->times.at(i)));
+                item.insert(QStringLiteral("timecode"), fileClock(job->times.at(i)));
+                list.append(item);
+            }
+            QJsonObject data;
+            data.insert(QStringLiteral("cells"), list);
+            data.insert(QStringLiteral("source"), path);
+            finishSheet(composeSheet(images, texts, layout), data, fmt, layout, QStringLiteral("%1 のコンタクトシート").arg(QFileInfo(path).fileName()), reply);
+        };
+        pumpFileSheet(job);
+    });
+}
+
 // ---- contact_sheet ----
 
 void toolContactSheet(const QJsonObject &args, ToolReply reply)
@@ -304,6 +720,15 @@ void toolContactSheet(const QJsonObject &args, ToolReply reply)
     ImageFormat fmt;
     if (!readFormat(args, fmt, fail)) {
         reply(fail);
+        return;
+    }
+    if (hasKey(args, QStringLiteral("path")) || hasKey(args, QStringLiteral("bin_id"))) {
+        // プロジェクトではなく、動画ファイルそのものを等間隔に描く
+        contactSheetFromFile(args, fmt, reply);
+        return;
+    }
+    if (auto problem = checkProject()) {
+        reply(*problem);
         return;
     }
     const int duration = pCore->projectDuration();
@@ -324,29 +749,10 @@ void toolContactSheet(const QJsonObject &args, ToolReply reply)
         return;
     }
     const int count = std::clamp(argInt(args, QStringLiteral("count"), 12), 1, MaxSheetFrames);
-    int columns = argInt(args, QStringLiteral("columns"), 4);
-    columns = std::clamp(columns, 1, 12);
-    columns = std::min(columns, count);
-    const int rows = (count + columns - 1) / columns;
-    const bool labels = argBool(args, QStringLiteral("labels"), true);
-    // 保存先（省略は一時フォルダ）。frame_export の output / overwrite と同じ決まり
-    const QString output = argString(args, QStringLiteral("output"));
-    const bool toFile = !output.trimmed().isEmpty();
-    if (toFile) {
-        if (QFileInfo(output).isRelative()) {
-            reply(ToolResult::fail(Code::BadArgument, QStringLiteral("output は絶対パスで指定してください")));
-            return;
-        }
-        const QString suffix = QFileInfo(output).suffix().toLower();
-        if (suffix != QLatin1String("png") && suffix != QLatin1String("jpg") && suffix != QLatin1String("jpeg")) {
-            reply(ToolResult::fail(Code::BadArgument, QStringLiteral("output の拡張子は .png か .jpg にしてください")));
-            return;
-        }
-        if (QFileInfo::exists(output) && !argBool(args, QStringLiteral("overwrite"), false)) {
-            reply(
-                ToolResult::fail(Code::BadArgument, QStringLiteral("書き出し先が既にあります: %1。上書きするなら overwrite: true にしてください").arg(output)));
-            return;
-        }
+    SheetLayout layout;
+    if (!readSheetLayout(args, count, layout, fail)) {
+        reply(fail);
+        return;
     }
 
     QList<int> frames;
@@ -360,85 +766,7 @@ void toolContactSheet(const QJsonObject &args, ToolReply reply)
         frames.append(std::clamp(int(std::lround(pos)), first, last - 1));
     }
 
-    startFrameJob(
-        frames,
-        [fmt, columns, rows, labels, output, toFile, reply](FrameJob &job) {
-            const QSize frameSize = job.images.first().size();
-            const double aspect = double(frameSize.width()) / std::max(1, frameSize.height());
-            // 全体の長辺が 960 を超えないよう、セルの大きさを決める
-            int cellW = MaxEdge / columns;
-            int cellH = int(std::lround(cellW / aspect));
-            if (cellH * rows > MaxEdge) {
-                cellH = MaxEdge / rows;
-                cellW = int(std::lround(cellH * aspect));
-            }
-            cellW = std::max(cellW, 16);
-            cellH = std::max(cellH, 16);
-            QImage sheet(cellW * columns, cellH * rows, QImage::Format_RGB32);
-            sheet.fill(QColor(24, 24, 24));
-            QPainter painter(&sheet);
-            painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-            QFont font = painter.font();
-            font.setPixelSize(std::clamp(cellH / 8, 9, 22));
-            painter.setFont(font);
-            QJsonArray list;
-            for (int i = 0; i < job.images.size(); ++i) {
-                const int col = i % columns;
-                const int row = i / columns;
-                const QRect cell(col * cellW, row * cellH, cellW, cellH);
-                const QImage scaled = job.images.at(i).scaled(cell.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-                painter.drawImage(cell.topLeft(), scaled);
-                if (labels) {
-                    const QString text = timecode(job.frames.at(i));
-                    const QRect band(cell.left(), cell.bottom() - font.pixelSize() - 5, cell.width(), font.pixelSize() + 6);
-                    painter.fillRect(band, QColor(0, 0, 0, 170));
-                    painter.setPen(Qt::white);
-                    painter.drawText(band.adjusted(4, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft, text);
-                }
-                QJsonObject item;
-                item.insert(QStringLiteral("index"), i);
-                item.insert(QStringLiteral("row"), row);
-                item.insert(QStringLiteral("column"), col);
-                putTime(item, QStringLiteral("time"), job.frames.at(i));
-                item.insert(QStringLiteral("timecode"), timecode(job.frames.at(i)));
-                list.append(item);
-            }
-            painter.end();
-
-            ToolResult result;
-            QJsonObject data;
-            data.insert(QStringLiteral("count"), list.size());
-            data.insert(QStringLiteral("columns"), columns);
-            data.insert(QStringLiteral("rows"), rows);
-            data.insert(QStringLiteral("width"), sheet.width());
-            data.insert(QStringLiteral("height"), sheet.height());
-            data.insert(QStringLiteral("cells"), list);
-            ImageFormat shown = fmt;
-            if (toFile) {
-                // 拡張子が保存の形式を決める。返す画像も同じ形式にそろえる
-                const bool jpeg = QFileInfo(output).suffix().compare(QLatin1String("png"), Qt::CaseInsensitive) != 0;
-                shown.format = jpeg ? QStringLiteral("jpeg") : QStringLiteral("png");
-                QDir().mkpath(QFileInfo(output).absolutePath());
-                if (!sheet.save(output, jpeg ? "JPEG" : "PNG", jpeg ? fmt.quality : -1)) {
-                    reply(ToolResult::fail(Code::Failed, QStringLiteral("画像を書けませんでした: %1").arg(output)));
-                    return;
-                }
-                data.insert(QStringLiteral("path"), output);
-                data.insert(QStringLiteral("size_bytes"), double(QFileInfo(output).size()));
-            } else {
-                data.insert(QStringLiteral("path"), saveTemp(sheet, QStringLiteral("sheet"), 0, fmt.format, fmt.quality));
-            }
-            result.data = data;
-            result.extraContent.append(imageContent(sheet, shown.format, shown.quality));
-            result.summary = QStringLiteral("コンタクトシート（%1 枚・%2 列 × %3 行・%4×%5）を描きました。左上から右へ、上から下の順です")
-                                 .arg(list.size())
-                                 .arg(columns)
-                                 .arg(rows)
-                                 .arg(sheet.width())
-                                 .arg(sheet.height());
-            reply(result);
-        },
-        reply);
+    startFrameJob(frames, [fmt, layout, reply](FrameJob &job) { finishFrameSheet(job, fmt, layout, QStringLiteral("コンタクトシート"), reply); }, reply);
 }
 
 // ---- window_screenshot ----
@@ -889,6 +1217,38 @@ ToolResult toolFrameExport(const QJsonObject &args)
     if (sar > 0 && std::abs(sar - 1.0) > 0.01) {
         image = image.scaled(int(std::lround(image.width() * sar)), image.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     }
+    // 出力の大きさ。片方だけなら縦横比を保つ。両方なら比がプロジェクトと同じでなければ断る
+    const bool hasWidth = hasKey(args, QStringLiteral("width"));
+    const bool hasHeight = hasKey(args, QStringLiteral("height"));
+    if (hasWidth || hasHeight) {
+        const int baseW = image.width();
+        const int baseH = image.height();
+        int outW = hasWidth ? argInt(args, QStringLiteral("width"), 0) : 0;
+        int outH = hasHeight ? argInt(args, QStringLiteral("height"), 0) : 0;
+        if ((hasWidth && (outW < 16 || outW > 8192)) || (hasHeight && (outH < 16 || outH > 8192))) {
+            return ToolResult::fail(Code::BadArgument, QStringLiteral("width・height は 16 から 8192（ピクセル）にしてください"));
+        }
+        if (hasWidth && hasHeight) {
+            const double asked = double(outW) / outH;
+            const double project = double(baseW) / baseH;
+            if (std::abs(asked - project) / project > 0.01) {
+                return ToolResult::fail(Code::BadArgument,
+                                        QStringLiteral("width×height（%1×%2）の縦横比が、プロジェクトの映像（%3×%4）と違います。片方だけを指定すると、"
+                                                       "縦横比を保って決まります")
+                                            .arg(outW)
+                                            .arg(outH)
+                                            .arg(baseW)
+                                            .arg(baseH));
+            }
+        } else if (hasWidth) {
+            outH = std::max(1, int(std::lround(double(baseH) * outW / baseW)));
+        } else {
+            outW = std::max(1, int(std::lround(double(baseW) * outH / baseH)));
+        }
+        if (outW != baseW || outH != baseH) {
+            image = image.scaled(outW, outH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        }
+    }
     QDir().mkpath(QFileInfo(output).absolutePath());
     const bool jpeg = suffix != QLatin1String("png");
     if (!image.save(output, jpeg ? "JPEG" : "PNG", jpeg ? std::clamp(argInt(args, QStringLiteral("quality"), 95), 10, 100) : -1)) {
@@ -900,7 +1260,8 @@ ToolResult toolFrameExport(const QJsonObject &args)
     data.insert(QStringLiteral("width"), image.width());
     data.insert(QStringLiteral("height"), image.height());
     data.insert(QStringLiteral("size_bytes"), double(QFileInfo(output).size()));
-    return ToolResult::ok(data, QStringLiteral("プロジェクトの完成した映像の 1 コマを、プロジェクトの解像度のまま書き出しました"));
+    return ToolResult::ok(data,
+                          QStringLiteral("プロジェクトの完成した映像の 1 コマを書き出しました（width・height を指定しなければ、プロジェクトの解像度のまま）"));
 }
 
 } // namespace
@@ -930,11 +1291,19 @@ void registerFrameTools(ToolRegistry &registry)
         d.description = QStringLiteral(
             "プロジェクトの完成した映像（全トラックの合成・タイトル・字幕・エフェクト込み）の、指定した時刻のフレームを画像で返す。長辺 960px まで。"
             "時刻は position（秒）・position_frame・positions（秒の配列）・frames（フレームの配列）で、1 回に 8 枚まで。"
+            "as_sheet: true にすると、9 枚以上（48 枚まで）でも contact_sheet と同じ 1 枚の一覧にまとめて返す（columns・labels・output・overwrite も使える）。"
             "画面のモニターの位置も再生も動かさない。編集の結果や、タイトルの見た目を確かめるのに使う。画像は一時ファイル（path）にも保存される。"
             "タイムラインの終わり（最後のクリップの終端）より後ろは、字幕があっても描かれず黒になる");
-        d.inputSchema = object(withFormat({{QStringLiteral("position"), num(QStringLiteral("時刻（秒）。position_frame でフレーム指定も可"))},
-                                           {QStringLiteral("positions"), array(num(QString()), QStringLiteral("時刻（秒）の配列"))},
-                                           {QStringLiteral("frames"), array(integer(QString()), QStringLiteral("フレーム番号の配列"))}}));
+        d.inputSchema = object(
+            withFormat({{QStringLiteral("position"), num(QStringLiteral("時刻（秒）。position_frame でフレーム指定も可"))},
+                        {QStringLiteral("positions"), array(num(QString()), QStringLiteral("時刻（秒）の配列"))},
+                        {QStringLiteral("frames"), array(integer(QString()), QStringLiteral("フレーム番号の配列"))},
+                        {QStringLiteral("as_sheet"),
+                         boolean(QStringLiteral("true で、指定した時刻のフレームを 1 枚の一覧にまとめて返す（48 枚まで）。省略は false（9 枚以上は断る）"))},
+                        {QStringLiteral("columns"), integer(QStringLiteral("as_sheet の列の数 1〜12。省略は 4"))},
+                        {QStringLiteral("labels"), boolean(QStringLiteral("as_sheet の各コマに時刻を入れる。省略は true"))},
+                        {QStringLiteral("output"), str(QStringLiteral("as_sheet の保存先のフルパス（.png か .jpg）。省略は一時フォルダ"))},
+                        {QStringLiteral("overwrite"), boolean(QStringLiteral("output が既にあれば上書きする。省略は false"))}}));
         d.readOnly = true;
         d.sideEffects = true;
         d.blockedByDialog = true;
@@ -946,18 +1315,27 @@ void registerFrameTools(ToolRegistry &registry)
         d.name = QStringLiteral("contact_sheet");
         d.description =
             QStringLiteral("区間を等間隔に区切ってフレームを描き、縮小して 1 枚の一覧にして返す（左上から右へ、上から下の順。各コマに時刻を入れる）。"
-                           "全体の長辺は 960px まで。編集全体の流れを 1 枚で見渡すのに使う。区間を省略するとプロジェクト全体");
-        d.inputSchema = object(
-            withFormat({{QStringLiteral("start"), num(QStringLiteral("区間の始まり（秒）。start_frame も可。省略は 0"))},
-                        {QStringLiteral("end"), num(QStringLiteral("区間の終わり（秒。含まない）。end_frame も可。省略はプロジェクトの終わり"))},
-                        {QStringLiteral("count"), integer(QStringLiteral("コマの数 1〜48。省略は 12"))},
-                        {QStringLiteral("columns"), integer(QStringLiteral("列の数 1〜12。省略は 4"))},
-                        {QStringLiteral("labels"), boolean(QStringLiteral("各コマに時刻を入れる。省略は true"))},
-                        {QStringLiteral("output"), str(QStringLiteral("保存先のフルパス（拡張子は png か jpg。フォルダが無ければ作る）。省略は一時フォルダ"))},
-                        {QStringLiteral("overwrite"), boolean(QStringLiteral("output が既にあれば上書きする。省略は false（上書きせず断る）"))}}));
+                           "全体の長辺は 960px まで。編集全体の流れを 1 枚で見渡すのに使う。区間を省略するとプロジェクト全体。"
+                           "path（動画のフルパス）か bin_id（media_list のクリップ）を指定すると、プロジェクトではなくそのファイルの start〜end を等間隔に描く"
+                           "（時刻はファイルの秒。長い録画でも速く、Kdenlive の画面は止まらない。プロジェクトが開いていなくても使える）");
+        d.inputSchema = object(withFormat(
+            {{QStringLiteral("path"), str(QStringLiteral("動画のフルパス。指定すると、プロジェクトではなくそのファイルを描く"))},
+             {QStringLiteral("bin_id"),
+              str(QStringLiteral("プロジェクトのビンのクリップ（media_list の bin_id）。path の代わりに、そのクリップのファイルを描く"))},
+             {QStringLiteral("start"),
+              num(QStringLiteral(
+                  "区間の始まり（秒）。start_frame も可。省略は 0。path・bin_id の時はファイル上の秒（\"HH:MM:SS.s\" も可。start_frame は使えない）"))},
+             {QStringLiteral("end"),
+              num(QStringLiteral("区間の終わり（秒。含まない）。end_frame も可。省略はプロジェクトの終わり（path・bin_id の時はファイルの終わり）"))},
+             {QStringLiteral("count"), integer(QStringLiteral("コマの数 1〜48。省略は 12"))},
+             {QStringLiteral("columns"), integer(QStringLiteral("列の数 1〜12。省略は 4"))},
+             {QStringLiteral("labels"), boolean(QStringLiteral("各コマに時刻を入れる。省略は true"))},
+             {QStringLiteral("output"), str(QStringLiteral("保存先のフルパス（拡張子は png か jpg。フォルダが無ければ作る）。省略は一時フォルダ"))},
+             {QStringLiteral("overwrite"), boolean(QStringLiteral("output が既にあれば上書きする。省略は false（上書きせず断る）"))}}));
         d.readOnly = true;
         d.sideEffects = true;
         d.blockedByDialog = true;
+        d.needsProject = false; // path 指定ならプロジェクトは要らない。プロジェクトを描く時は、ツールの中で NO_PROJECT / BUSY を返す
         d.async = toolContactSheet;
         registry.add(std::move(d));
     }
@@ -1058,14 +1436,18 @@ void registerFrameTools(ToolRegistry &registry)
         ToolDef d;
         d.name = QStringLiteral("frame_export");
         d.description = QStringLiteral(
-            "プロジェクトの完成した映像（全トラックの合成・タイトル・字幕・エフェクト込み）の 1 コマを、プロジェクトの解像度のまま画像ファイル（png / "
-            "jpg）へ書き出す。"
+            "プロジェクトの完成した映像（全トラックの合成・タイトル・字幕・エフェクト込み）の 1 コマを、画像ファイル（png / jpg）へ書き出す。"
+            "大きさは既定ではプロジェクトの解像度のまま。width・height "
+            "で変えられる（片方だけなら縦横比を保つ。両方なら縦横比がプロジェクトと同じでなければ断る）。"
             "position を省略するとモニターの今の位置。確認用に見るだけなら frame_preview を使う。既にあるファイルは overwrite: true が無ければ上書きしない");
-        d.inputSchema = object({{QStringLiteral("output"), str(QStringLiteral("書き出し先のフルパス（.png か .jpg）"))},
-                                {QStringLiteral("position"), num(QStringLiteral("位置（秒）。position_frame も可。省略はモニターの今の位置"))},
-                                {QStringLiteral("quality"), integer(QStringLiteral("jpg の品質 10〜100。省略は 95"))},
-                                {QStringLiteral("overwrite"), boolean(QStringLiteral("既にあるファイルを上書きする。省略は false"))}},
-                               {QStringLiteral("output")});
+        d.inputSchema =
+            object({{QStringLiteral("output"), str(QStringLiteral("書き出し先のフルパス（.png か .jpg）"))},
+                    {QStringLiteral("position"), num(QStringLiteral("位置（秒）。position_frame も可。省略はモニターの今の位置"))},
+                    {QStringLiteral("width"), integer(QStringLiteral("出力の幅（ピクセル 16〜8192）。片方だけなら縦横比を保つ。省略はプロジェクトの幅"))},
+                    {QStringLiteral("height"), integer(QStringLiteral("出力の高さ（ピクセル 16〜8192）。両方指定する時は、比がプロジェクトと同じであること"))},
+                    {QStringLiteral("quality"), integer(QStringLiteral("jpg の品質 10〜100。省略は 95"))},
+                    {QStringLiteral("overwrite"), boolean(QStringLiteral("既にあるファイルを上書きする。省略は false"))}},
+                   {QStringLiteral("output")});
         d.sync = toolFrameExport;
         registry.add(std::move(d));
     }

@@ -62,13 +62,20 @@ QJsonObject projectJson()
     p.insert(QStringLiteral("open"), doc != nullptr);
     if (!doc) {
         // 開く途中で文書が無い間も loading を true にする（app_wait_ready が準備完了と取り違えないため）
-        p.insert(QStringLiteral("loading"), projectLoading());
+        const bool loading = projectLoading();
+        p.insert(QStringLiteral("loading"), loading);
+        if (loading) {
+            p.insert(QStringLiteral("loading_progress"), loadingProgressJson());
+        }
         return p;
     }
     p.insert(QStringLiteral("name"), doc->projectName());
     p.insert(QStringLiteral("path"), doc->url().toLocalFile());
     p.insert(QStringLiteral("modified"), doc->isModified());
     p.insert(QStringLiteral("loading"), doc->loading);
+    if (doc->loading) {
+        p.insert(QStringLiteral("loading_progress"), loadingProgressJson());
+    }
     if (!doc->loading && pCore->getCurrentProfile()) {
         p.insert(QStringLiteral("profile"), profileJson(pCore->getCurrentProfile().get()));
         p.insert(QStringLiteral("fps"), round3(pCore->getCurrentFps()));
@@ -470,33 +477,31 @@ ToolResult toolProjectSave(const QJsonObject &args)
 void toolAppQuit(const QJsonObject &args, ToolReply reply)
 {
     const bool force = argBool(args, QStringLiteral("force"), false);
+    KdenliveDoc *doc = (pCore && pCore->projectManager()) ? pCore->projectManager()->current() : nullptr;
+    const bool unsaved = doc && doc->isModified();
+    int stoppedJobs = 0;
     if (!force) {
-        // 動いているジョブがあれば終了しない（render と同じ。捨ててよい時だけ force）
-        QStringList running;
-        if (renderJobsRunning()) {
-            running << QStringLiteral("書き出し（render_wait で待つか render_abort で止める）");
-        }
-        if (analysisJobsRunning()) {
-            running << QStringLiteral("解析・文字起こし（analysis_wait で待つか analysis_abort で止める）");
-        }
-        if (ttsJobsRunning()) {
-            running << QStringLiteral("VOICEVOX の読み上げ（tts_wait で待つ）");
-        }
-        if (mediaJobsRunning()) {
-            running << QStringLiteral("素材のジョブ（プロキシ・変換・切り出しなど。media_job_wait で待つ）");
-        }
-        if (frameJobsRunning()) {
-            running << QStringLiteral("フレームの描画（数秒で終わる）");
-        }
-        if (!running.isEmpty()) {
-            reply(ToolResult::fail(Code::Failed,
-                                   QStringLiteral("実行中のジョブがあるため、終了しません: %1。終わるのを待つか止めてください（捨ててよい時だけ force: true）")
-                                       .arg(running.join(QStringLiteral("、")))));
-            return;
+        // 動いているジョブがあれば終了しない（render と同じ。捨ててよい時だけ force）。ただし、未保存の変更が無く、残っているのが
+        // 後で作り直せるジョブ（サムネイル・波形・キャッシュ）だけなら、それを止めて閉じる
+        bool onlyRecreatable = false;
+        const QJsonArray jobs = runningJobsJson(&onlyRecreatable);
+        if (!jobs.isEmpty()) {
+            if (!onlyRecreatable) {
+                QJsonObject extra;
+                extra.insert(QStringLiteral("jobs"), jobs);
+                reply(ToolResult::fail(
+                    Code::Failed,
+                    QStringLiteral("実行中のジョブがあるため、終了しません: %1。終わるのを待つか止めてください（捨ててよい時だけ force: true）")
+                        .arg(runningJobsText(jobs)),
+                    extra));
+                return;
+            }
+            if (!unsaved) {
+                stoppedJobs = stopRecreatableMediaJobs();
+            }
         }
     }
-    KdenliveDoc *doc = (pCore && pCore->projectManager()) ? pCore->projectManager()->current() : nullptr;
-    if (doc && doc->isModified() && !force) {
+    if (unsaved && !force) {
         QJsonObject extra;
         extra.insert(QStringLiteral("project"), projectJson());
         reply(ToolResult::fail(Code::Unsaved,
@@ -506,6 +511,9 @@ void toolAppQuit(const QJsonObject &args, ToolReply reply)
     }
     QJsonObject data;
     data.insert(QStringLiteral("quitting"), true);
+    if (stoppedJobs > 0) {
+        data.insert(QStringLiteral("stopped_recreatable_jobs"), stoppedJobs);
+    }
     reply(ToolResult::ok(data, QStringLiteral("Kdenlive を終了します")));
     // 応答を送ってから終了する。force の「変更済み」の印は、閉じる直前まで落とさない（閉じられなかった時は戻す）
     QPointer<KdenliveDoc> quitDoc(doc);

@@ -18,8 +18,11 @@
 #include "bin/projectitemmodel.h"
 #include "core.h"
 #include "doc/kdenlivedoc.h"
+#include "doc/kthumb.h"
 #include "project/projectmanager.h"
 #include "timeline2/model/timelineitemmodel.hpp"
+
+#include <mlt++/Mlt.h>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -28,7 +31,9 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QJsonArray>
+#include <QRect>
 #include <QStandardPaths>
 #include <QTimer>
 #include <algorithm>
@@ -49,6 +54,11 @@ bool hasKey(const QJsonObject &args, const QString &key)
 bool parseColor(const QJsonValue &value, const QString &key, QColor &out, ToolResult &fail)
 {
     const QString text = value.toString();
+    if (text == QLatin1String("default")) {
+        // スタイルの既定の色へ戻す
+        out = QColor();
+        return true;
+    }
     QColor c(text);
     if (!c.isValid()) {
         fail = ToolResult::fail(
@@ -74,6 +84,11 @@ bool readGradient(const QJsonValue &value, const QString &key, QString &out, Too
     if (value.isNull() || value.isUndefined()) {
         return true;
     }
+    if (value.isBool() && !value.toBool()) {
+        // false でグラデーションを外す
+        out.clear();
+        return true;
+    }
     if (!value.isObject()) {
         fail = ToolResult::fail(Code::BadArgument, QStringLiteral("%1 は {from, to, from_pos, to_pos, angle} のオブジェクトで指定してください").arg(key));
         return false;
@@ -97,6 +112,9 @@ bool readAnimation(const QJsonValue &value, TitleSpec &spec, ToolResult &fail)
     if (value.isNull() || value.isUndefined()) {
         return true;
     }
+    // 渡した動きで置き換える（none も含む）
+    spec.viewStart.clear();
+    spec.viewEnd.clear();
     const double W = spec.width;
     const double H = spec.height;
     auto rectText = [](double x, double y, double w, double h) { return QStringLiteral("%1,%2,%3,%4").arg(x).arg(y).arg(w).arg(h); };
@@ -158,6 +176,8 @@ bool readItems(const QJsonValue &value, TitleSpec &spec, ToolResult &fail)
         fail = ToolResult::fail(Code::BadArgument, QStringLiteral("items は配列で指定してください"));
         return false;
     }
+    // 渡した配列で置き換える（空配列で全部外す）
+    spec.items.clear();
     for (const QJsonValue &v : value.toArray()) {
         const QJsonObject o = v.toObject();
         TitleItem it;
@@ -186,9 +206,16 @@ bool readItems(const QJsonValue &value, TitleSpec &spec, ToolResult &fail)
 /** タイトルの見た目の引数を読む（title_add と title_edit が共通で使う）。text が無いのはテンプレートの時だけ許す */
 bool readSpec(const QJsonObject &args, TitleSpec &spec, ToolResult &fail)
 {
-    spec.text = argString(args, QStringLiteral("text"));
-    spec.subtext = argString(args, QStringLiteral("subtext"));
-    spec.style = argString(args, QStringLiteral("style"));
+    // spec は今の値（title_add は既定、title_edit は今のタイトルの値）から始まる。渡された項目だけを上書きし、渡されなかった項目には触れない
+    if (hasKey(args, QStringLiteral("text"))) {
+        spec.text = argString(args, QStringLiteral("text"));
+    }
+    if (hasKey(args, QStringLiteral("subtext"))) {
+        spec.subtext = argString(args, QStringLiteral("subtext"));
+    }
+    if (hasKey(args, QStringLiteral("style"))) {
+        spec.style = argString(args, QStringLiteral("style"));
+    }
     if (spec.style.isEmpty()) {
         spec.style = QStringLiteral("lower_third");
     }
@@ -196,7 +223,9 @@ bool readSpec(const QJsonObject &args, TitleSpec &spec, ToolResult &fail)
     spec.width = frame.width();
     spec.height = frame.height();
 
-    spec.font = argString(args, QStringLiteral("font"));
+    if (hasKey(args, QStringLiteral("font"))) {
+        spec.font = argString(args, QStringLiteral("font"));
+    }
     if (hasKey(args, QStringLiteral("weight"))) {
         spec.weight = std::clamp(argInt(args, QStringLiteral("weight"), 700), 1, 1000);
     } else if (hasKey(args, QStringLiteral("bold"))) {
@@ -240,12 +269,31 @@ bool readSpec(const QJsonObject &args, TitleSpec &spec, ToolResult &fail)
     if (hasKey(args, QStringLiteral("band"))) {
         spec.band = argBool(args, QStringLiteral("band"), true) ? 1 : 0;
     }
-    spec.align = argString(args, QStringLiteral("align"));
-    if (hasKey(args, QStringLiteral("x"))) {
-        spec.x = argInt(args, QStringLiteral("x"), 0);
+    if (hasKey(args, QStringLiteral("align"))) {
+        spec.align = argString(args, QStringLiteral("align"));
     }
-    if (hasKey(args, QStringLiteral("y"))) {
-        spec.y = argInt(args, QStringLiteral("y"), 0);
+    // x / y は数値（左上の座標）か "center"（文字の外接矩形の中心を画面の中心に置く）
+    const struct
+    {
+        const char *key;
+        int *value;
+        bool *center;
+    } axes[] = {{"x", &spec.x, &spec.centerX}, {"y", &spec.y, &spec.centerY}};
+    for (const auto &axis : axes) {
+        const QString key = QString::fromLatin1(axis.key);
+        if (!hasKey(args, key)) {
+            continue;
+        }
+        const QJsonValue v = args.value(key);
+        if (v.isString() && v.toString() == QLatin1String("center")) {
+            *axis.center = true;
+        } else if (v.isDouble()) {
+            *axis.value = int(std::lround(v.toDouble()));
+            *axis.center = false;
+        } else {
+            fail = ToolResult::fail(Code::BadArgument, QStringLiteral("%1 は数値（ピクセル）か \"center\" にしてください").arg(key));
+            return false;
+        }
     }
     if (hasKey(args, QStringLiteral("rotation"))) {
         spec.rotation = args.value(QStringLiteral("rotation")).toDouble(0.0);
@@ -281,6 +329,7 @@ bool readSpec(const QJsonObject &args, TitleSpec &spec, ToolResult &fail)
         return false;
     }
     if (hasKey(args, QStringLiteral("texts")) && args.value(QStringLiteral("texts")).isArray()) {
+        spec.texts.clear();
         for (const QJsonValue &v : args.value(QStringLiteral("texts")).toArray()) {
             spec.texts << v.toString();
         }
@@ -354,6 +403,124 @@ bool loadTemplate(const QJsonObject &args, TitleSpec &spec, ToolResult &fail)
     return true;
 }
 
+/**
+ * タイトルの xml の文字（縁取り・影を含む）が実際に描かれる外接矩形（画面のピクセル）。レイアウトの計算ではなく、kdenlivetitle で描いた画素の
+ * alpha から求める。文字以外の図形・画像・帯は除き、動き（表示範囲）は止め、最後のフレームで描く（タイプライターの文字が全部出る）。
+ * 何も描かれなければ空の矩形
+ */
+QRect measureTextBounds(const QString &xml, int width, int height)
+{
+    QDomDocument doc;
+    if (!doc.setContent(xml)) {
+        return QRect();
+    }
+    QDomElement root = doc.documentElement();
+    QList<QDomElement> others;
+    const QDomNodeList items = root.elementsByTagName(QStringLiteral("item"));
+    for (int i = 0; i < items.count(); ++i) {
+        const QDomElement item = items.at(i).toElement();
+        if (item.attribute(QStringLiteral("type")) != QLatin1String("QGraphicsTextItem")) {
+            others << item;
+        }
+    }
+    for (QDomElement &item : others) {
+        item.parentNode().removeChild(item);
+    }
+    const QString full = QStringLiteral("0,0,%1,%2").arg(width).arg(height);
+    for (const QString &tag : {QStringLiteral("startviewport"), QStringLiteral("endviewport")}) {
+        QDomElement viewport = root.firstChildElement(tag);
+        if (!viewport.isNull()) {
+            viewport.setAttribute(QStringLiteral("rect"), full);
+        }
+    }
+    const int duration = std::max(1, root.attribute(QStringLiteral("duration")).toInt());
+    const QByteArray data = doc.toString().toUtf8();
+
+    Mlt::Producer producer(pCore->getProjectProfile(), "kdenlivetitle:");
+    if (!producer.is_valid()) {
+        return QRect();
+    }
+    producer.set("xmldata", data.constData());
+    producer.set("length", duration);
+    producer.set("out", duration - 1);
+    const QImage image = KThumb::getFrame(producer, duration - 1, width, height, 0);
+    if (image.isNull() || image.format() != QImage::Format_ARGB32) {
+        return QRect();
+    }
+    int minX = image.width();
+    int minY = image.height();
+    int maxX = -1;
+    int maxY = -1;
+    for (int y = 0; y < image.height(); ++y) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+        for (int x = 0; x < image.width(); ++x) {
+            if (qAlpha(line[x]) > 0) {
+                minX = std::min(minX, x);
+                maxX = std::max(maxX, x);
+                minY = std::min(minY, y);
+                maxY = std::max(maxY, y);
+            }
+        }
+    }
+    if (maxX < 0) {
+        return QRect();
+    }
+    return QRect(minX, minY, maxX - minX + 1, maxY - minY + 1);
+}
+
+QJsonObject boundsJson(const QRect &r)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("x"), r.x());
+    o.insert(QStringLiteral("y"), r.y());
+    o.insert(QStringLiteral("w"), r.width());
+    o.insert(QStringLiteral("h"), r.height());
+    return o;
+}
+
+/**
+ * spec からタイトルの xml を組み立て、文字の外接矩形を測る。x / y が "center" の時は、外接矩形の中心が画面の中心に来るまで
+ * x / y を補正して組み立て直す（spec.x / spec.y に確定した値を入れる）。xml には組み立てに使った入力を埋め込む
+ */
+bool buildPlacedTitle(TitleSpec &spec, int frames, QString &xml, QString *usedFont, QRect &bounds, QString *error)
+{
+    const bool centering = spec.templateXml.isEmpty() && (spec.centerX || spec.centerY);
+    if (centering) {
+        // 平行移動で動かすので、基準の位置を決めて測る
+        if (spec.centerX) {
+            spec.x = 0;
+        }
+        if (spec.centerY) {
+            spec.y = 0;
+        }
+    }
+    for (int pass = 0; pass < 4; ++pass) {
+        xml = buildTitleXml(spec, frames, usedFont, error);
+        if (xml.isEmpty()) {
+            return false;
+        }
+        bounds = measureTextBounds(xml, spec.width, spec.height);
+        if (!centering) {
+            break;
+        }
+        if (bounds.isEmpty()) {
+            if (error) {
+                *error = QStringLiteral("文字が描かれなかったため、中央に置くための位置を測れませんでした（文字の色が透明の可能性があります）");
+            }
+            return false;
+        }
+        const int dx = spec.centerX ? int(std::lround(spec.width / 2.0 - (bounds.x() + bounds.width() / 2.0))) : 0;
+        const int dy = spec.centerY ? int(std::lround(spec.height / 2.0 - (bounds.y() + bounds.height() / 2.0))) : 0;
+        if ((dx == 0 && dy == 0) || pass == 3) {
+            break;
+        }
+        spec.x += dx;
+        spec.y += dy;
+    }
+    xml = embedTitleSpec(xml, spec);
+    return true;
+}
+
 /** タイトルのクリップの読み込み完了を、ローカルのイベントループで待つ状態 */
 struct WaitState
 {
@@ -419,8 +586,9 @@ ToolResult titleAdd(const QJsonObject &args)
 
     QString error;
     QString usedFont;
-    const QString xml = buildTitleXml(spec, frames, &usedFont, &error);
-    if (xml.isEmpty()) {
+    QString xml;
+    QRect bounds;
+    if (!buildPlacedTitle(spec, frames, xml, &usedFont, bounds, &error)) {
         return ToolResult::fail(Code::BadArgument, error);
     }
 
@@ -479,6 +647,10 @@ ToolResult titleAdd(const QJsonObject &args)
     data.insert(QStringLiteral("clip_id"), clipId);
     data.insert(QStringLiteral("style"), spec.style);
     data.insert(QStringLiteral("font"), usedFont);
+    if (!bounds.isEmpty()) {
+        // 文字の外接矩形（縁取り・影を含む。画面のピクセル）
+        data.insert(QStringLiteral("bounds"), boundsJson(bounds));
+    }
     data.insert(QStringLiteral("clip"), timelineClipJson(*tl, clipId));
     return ToolResult::ok(data, QStringLiteral("タイトルを置きました（clip_id=%1）").arg(clipId));
 }
@@ -529,7 +701,11 @@ QString patchTexts(const QString &xml, const QJsonArray &texts, int *changed)
     if (changed) {
         *changed = count;
     }
-    return doc.toString();
+    // 埋め込んだ入力の文字（1 つ目が text、2 つ目が subtext）も合わせる。合わせないと、次の見た目の変更で古い文字に戻る
+    const bool setText = texts.size() > 0 && !texts.at(0).isNull();
+    const bool setSubtext = texts.size() > 1 && !texts.at(1).isNull();
+    return updateEmbeddedTexts(doc.toString(), setText ? texts.at(0).toString() : QString(), setSubtext ? texts.at(1).toString() : QString(), setText,
+                               setSubtext);
 }
 
 ToolResult titleEdit(const QJsonObject &args)
@@ -612,14 +788,18 @@ ToolResult titleEdit(const QJsonObject &args)
     }
     QString newXml = oldXml;
     int changedTexts = 0;
+    QRect bounds;
+    bool boundsKnown = false;
     if (rebuild) {
+        // 今のタイトルを作った時の入力から始め、渡された項目だけを上書きする（渡さなかった style・band・色・影などは今のまま）
         TitleSpec spec;
+        const bool restored = extractTitleSpec(oldXml, spec);
         ToolResult fail;
         if (!readSpec(args, spec, fail) || !loadTemplate(args, spec, fail)) {
             return fail;
         }
-        if (spec.templateXml.isEmpty() && spec.text.trimmed().isEmpty()) {
-            // 文字を省くと、今の最初の文字を引き継ぐ
+        if (!restored && spec.templateXml.isEmpty() && spec.text.trimmed().isEmpty()) {
+            // 入力が残っていない（Kdenlive のタイトラーで直した・テンプレートから作った）タイトルは、見た目を既定から作り直し、文字だけ今のものを引き継ぐ
             const QStringList current = titleTexts(oldXml);
             if (!current.isEmpty()) {
                 spec.text = current.at(0);
@@ -630,10 +810,10 @@ ToolResult titleEdit(const QJsonObject &args)
         }
         QString error;
         QString usedFont;
-        newXml = buildTitleXml(spec, frames, &usedFont, &error);
-        if (newXml.isEmpty()) {
+        if (!buildPlacedTitle(spec, frames, newXml, &usedFont, bounds, &error)) {
             return ToolResult::fail(Code::BadArgument, error);
         }
+        boundsKnown = true;
     } else if (hasKey(args, QStringLiteral("texts")) && args.value(QStringLiteral("texts")).isArray()) {
         newXml = patchTexts(oldXml, args.value(QStringLiteral("texts")).toArray(), &changedTexts);
         if (newXml.isEmpty()) {
@@ -688,6 +868,14 @@ ToolResult titleEdit(const QJsonObject &args)
                 rebuild ? QStringLiteral("rebuild") : (changedTexts > 0 ? QStringLiteral("texts") : QStringLiteral("duration_or_name")));
     data.insert(QStringLiteral("texts"), QJsonArray::fromStringList(titleTexts(newXml)));
     data.insert(QStringLiteral("duration_frames"), frames);
+    if (!boundsKnown) {
+        const QSize size = pCore->getCurrentFrameSize();
+        bounds = measureTextBounds(newXml, size.width(), size.height());
+    }
+    if (!bounds.isEmpty()) {
+        // 文字の外接矩形（縁取り・影を含む。画面のピクセル）
+        data.insert(QStringLiteral("bounds"), boundsJson(bounds));
+    }
     return ToolResult::ok(data, QStringLiteral("タイトルを直しました（bin_id=%1。タイムラインに置いた分も変わります）").arg(binId));
 }
 
@@ -705,7 +893,9 @@ QMap<QString, QJsonObject> styleProps()
     m.insert(QStringLiteral("italic"), Schema::boolean(QStringLiteral("斜体")));
     m.insert(QStringLiteral("underline"), Schema::boolean(QStringLiteral("下線")));
     m.insert(QStringLiteral("letter_spacing"), Schema::integer(QStringLiteral("字間（ピクセル）")));
-    m.insert(QStringLiteral("color"), Schema::str(QStringLiteral("文字の色。\"#rrggbb\"・\"#aarrggbb\"・色名")));
+    m.insert(QStringLiteral("color"),
+             Schema::str(QStringLiteral(
+                 "文字の色。\"#rrggbb\"・\"#aarrggbb\"・色名。\"default\" でスタイルの既定の色へ戻す（outline_color・shadow_color・band_color も同じ）")));
     m.insert(QStringLiteral("outline_color"), Schema::str(QStringLiteral("縁取りの色")));
     m.insert(QStringLiteral("outline_width"), Schema::num(QStringLiteral("縁取りの太さ（0 でなし）")));
     m.insert(QStringLiteral("shadow"), Schema::boolean(QStringLiteral("影をつける")));
@@ -716,8 +906,10 @@ QMap<QString, QJsonObject> styleProps()
     m.insert(QStringLiteral("band"), Schema::boolean(QStringLiteral("文字の後ろの帯をつける")));
     m.insert(QStringLiteral("band_color"), Schema::str(QStringLiteral("帯の色（不透明度つき \"#aarrggbb\" 可）")));
     m.insert(QStringLiteral("align"), Schema::enumStr({QStringLiteral("left"), QStringLiteral("center"), QStringLiteral("right")}, QStringLiteral("揃え")));
-    m.insert(QStringLiteral("x"), Schema::integer(QStringLiteral("文字の左上の x 座標（ピクセル。画面の左上が 0,0）。省略はスタイルの既定")));
-    m.insert(QStringLiteral("y"), Schema::integer(QStringLiteral("文字の左上の y 座標（ピクセル）")));
+    m.insert(QStringLiteral("x"), Schema::any(QStringLiteral("文字の左上の x 座標（ピクセル。画面の左上が 0,0）か、\"center\"。\"center\" "
+                                                             "は、縁取り・影を含む文字の外接矩形の中心が画面の中心に来るように置く。省略はスタイルの既定")));
+    m.insert(QStringLiteral("y"),
+             Schema::any(QStringLiteral("文字の左上の y 座標（ピクセル）か、\"center\"（x の \"center\" と同じく、外接矩形の中心を画面の中心に置く）")));
     m.insert(QStringLiteral("rotation"), Schema::num(QStringLiteral("文字の回転（度。文字の中心回り。時計回りが正）")));
     m.insert(QStringLiteral("gradient"),
              Schema::object({{QStringLiteral("from"), Schema::str(QStringLiteral("開始の色"))},
@@ -725,7 +917,7 @@ QMap<QString, QJsonObject> styleProps()
                              {QStringLiteral("from_pos"), Schema::num(QStringLiteral("開始の位置（%）。省略は 0"))},
                              {QStringLiteral("to_pos"), Schema::num(QStringLiteral("終了の位置（%）。省略は 100"))},
                              {QStringLiteral("angle"), Schema::num(QStringLiteral("向き（度）。0 で左から右、90 で上から下。省略は 90"))}},
-                            {}, QStringLiteral("文字の色をグラデーションにする（color より優先）")));
+                            {}, QStringLiteral("文字の色をグラデーションにする（color より優先）。false で外す")));
     m.insert(QStringLiteral("typewriter"),
              Schema::object({{QStringLiteral("step"), Schema::integer(QStringLiteral("1 文字（単語・行）を出す間隔のフレーム数。省略は 2"))},
                              {QStringLiteral("mode"), Schema::enumStr({QStringLiteral("char"), QStringLiteral("word"), QStringLiteral("line")},
@@ -794,12 +986,16 @@ void registerTitleTools(ToolRegistry &registry)
         d.name = QStringLiteral("title_edit");
         d.description =
             QStringLiteral("置いたタイトルを直す。bin_id か clip_id で指す（同じタイトルを使うクリップがすべて変わる）。text・色などの見た目を指定すると、"
-                           "title_add と同じ引数で作り直す（指定しなかった項目は既定に戻る。文字を省くと今の文字を引き継ぐ）。texts "
-                           "だけを渡すと、見た目を変えずに文字を順に置き換える。"
+                           "title_add と同じ引数で作り直す。指定した項目だけが変わり、指定しなかった項目（style・帯・色・影・位置など）は今の値のまま。"
+                           "既定へ戻すには、色は \"default\"、グラデーションは false、動きは \"none\"、図形は空の配列を渡す。"
+                           "title_add で作った後に Kdenlive のタイトラーで直したタイトルと、template から作ったタイトルは、作った時の値が残っていないので、"
+                           "見た目は既定から作り直す（文字は引き継ぐ）。texts "
+                           "だけを渡すと、見た目を変えずに文字を順に置き換える。title_add・title_edit は、文字の外接矩形 bounds "
+                           "{x,y,w,h}（縁取り・影を含む。画面のピクセル）を返す。"
                            "何も指定しないと今の文字と長さを返す。list_templates=true でテンプレートの一覧を返す");
         QJsonObject props{{QStringLiteral("bin_id"), Schema::str(QStringLiteral("タイトルの bin_id"))},
                           {QStringLiteral("clip_id"), Schema::integer(QStringLiteral("タイムラインのタイトルのクリップ。bin_id の代わり"))},
-                          {QStringLiteral("text"), Schema::str(QStringLiteral("新しい文字（これを指定すると作り直す）"))},
+                          {QStringLiteral("text"), Schema::str(QStringLiteral("新しい文字（見た目の引数のどれかを指定すると作り直す。省略は今の文字のまま）"))},
                           {QStringLiteral("duration"), Schema::num(QStringLiteral("新しい長さ（秒）。duration_frame も可"))},
                           {QStringLiteral("name"), Schema::str(QStringLiteral("ビンでの名前"))},
                           {QStringLiteral("list_templates"), Schema::boolean(QStringLiteral("true でテンプレートの一覧を返す（ほかの引数は要らない）"))}};

@@ -136,6 +136,57 @@ QString encoderSignature(const QString &path)
     return QStringLiteral("none");
 }
 
+/** ffmpeg の出力から、デコードのエラー（[error] 以上の行）を数える。ログの上限とは別に、出力の全部を行ごとに見る */
+struct DecodeErrors
+{
+    int count{0};
+    QStringList first;  // 最初の数行
+    QByteArray pending; // 改行までまだ届いていない行の頭
+
+    void feed(const QByteArray &chunk)
+    {
+        pending.append(chunk);
+        int from = 0;
+        for (;;) {
+            int nl = pending.indexOf('\n', from);
+            if (nl < 0) {
+                break;
+            }
+            line(pending.mid(from, nl - from));
+            from = nl + 1;
+        }
+        pending.remove(0, from);
+        if (pending.size() > 65536) {
+            pending.clear(); // 改行の無い異常に長い出力
+        }
+    }
+    void finish()
+    {
+        if (!pending.isEmpty()) {
+            line(pending);
+            pending.clear();
+        }
+    }
+    void line(const QByteArray &raw)
+    {
+        // -loglevel level+info の行には、[error] のようにレベルが付く
+        if (raw.contains("[error]") || raw.contains("[fatal]") || raw.contains("[panic]")) {
+            ++count;
+            if (first.size() < 5) {
+                first << QString::fromUtf8(raw).trimmed().left(300);
+            }
+        }
+    }
+};
+
+QJsonObject decodeErrorsJson(const DecodeErrors &e)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("count"), e.count);
+    o.insert(QStringLiteral("first"), QJsonArray::fromStringList(e.first));
+    return o;
+}
+
 QJsonObject parseAnalysis(const QString &log, const std::shared_ptr<QcRun> &run)
 {
     QJsonObject data;
@@ -279,6 +330,17 @@ void judge(QJsonObject &data, const std::shared_ptr<QcRun> &run)
     } else {
         addProblem(QStringLiteral("映像のトラックがありません"));
     }
+    // 動画全体をデコードして数えたエラー。壊れていれば不合格にする
+    const QJsonObject decode = data.value(QStringLiteral("decode_errors")).toObject();
+    if (decode.value(QStringLiteral("count")).toInt() > 0) {
+        QStringList lines;
+        for (const QJsonValue &v : decode.value(QStringLiteral("first")).toArray()) {
+            lines << v.toString();
+        }
+        addProblem(QStringLiteral("デコードのエラーが %1 件あります（ファイルが壊れている可能性があります）。最初の行: %2")
+                       .arg(decode.value(QStringLiteral("count")).toInt())
+                       .arg(lines.join(QStringLiteral(" / "))));
+    }
     data.insert(QStringLiteral("ok"), problems.isEmpty());
     data.insert(QStringLiteral("problems"), problems);
 }
@@ -290,7 +352,7 @@ void startAnalysis(const std::shared_ptr<QcRun> &run)
                         QStringLiteral("-nostdin"),
                         QStringLiteral("-nostats"),
                         QStringLiteral("-loglevel"),
-                        QStringLiteral("info"),
+                        QStringLiteral("level+info"),
                         QStringLiteral("-i"),
                         p.path};
     if (run->hasVideo) {
@@ -314,8 +376,10 @@ void startAnalysis(const std::shared_ptr<QcRun> &run)
     run->process = proc;
     proc->setProcessChannelMode(QProcess::MergedChannels);
     auto log = std::make_shared<QByteArray>();
-    QObject::connect(proc, &QProcess::readyRead, qApp, [proc, log]() {
+    auto decodeErrors = std::make_shared<DecodeErrors>();
+    QObject::connect(proc, &QProcess::readyRead, qApp, [proc, log, decodeErrors]() {
         const QByteArray chunk = proc->readAll();
+        decodeErrors->feed(chunk);
         if (log->size() < MaxLogBytes) {
             log->append(chunk);
         }
@@ -326,8 +390,10 @@ void startAnalysis(const std::shared_ptr<QcRun> &run)
             proc->deleteLater();
         }
     });
-    QObject::connect(proc, &QProcess::finished, qApp, [run, proc, log](int exitCode, QProcess::ExitStatus status) {
+    QObject::connect(proc, &QProcess::finished, qApp, [run, proc, log, decodeErrors](int exitCode, QProcess::ExitStatus status) {
         proc->deleteLater();
+        decodeErrors->feed(proc->readAll());
+        decodeErrors->finish();
         if (run->answered) {
             return;
         }
@@ -338,6 +404,7 @@ void startAnalysis(const std::shared_ptr<QcRun> &run)
             return;
         }
         QJsonObject data = parseAnalysis(text, run);
+        data.insert(QStringLiteral("decode_errors"), decodeErrorsJson(*decodeErrors));
         judge(data, run);
         data.insert(QStringLiteral("path"), run->params.path);
         data.insert(QStringLiteral("file"), run->probe);
@@ -387,7 +454,10 @@ void toolQcCheck(const QJsonObject &args, ToolReply reply)
     p.silenceMin = std::max(0.1, argDouble(args, QStringLiteral("silence_min_duration"), p.silenceMin));
 
     if (qcBusy()) {
-        reply(ToolResult::fail(Code::Failed, QStringLiteral("別の検査が実行中です。終わってからもう一度呼んでください")));
+        QJsonObject busyInfo;
+        busyInfo.insert(QStringLiteral("kind"), QStringLiteral("qc_check"));
+        busyInfo.insert(QStringLiteral("retry_after_seconds"), 5);
+        reply(ToolResult::fail(Code::Busy, QStringLiteral("別の検査が実行中です（qc_check）。終わってからもう一度呼んでください"), busyInfo));
         return;
     }
     auto run = std::make_shared<QcRun>();
@@ -480,7 +550,8 @@ void registerQcTools(ToolRegistry &registry)
     ToolDef d;
     d.name = QStringLiteral("qc_check");
     d.description = QStringLiteral(
-        "書き出した動画を ffmpeg で検査する。長さ・形式、統合ラウドネス（LUFS）とトゥルーピーク（dBTP）、黒い区間、止まった区間、無音の区間を調べ、"
+        "書き出した動画を ffmpeg で検査する。長さ・形式、統合ラウドネス（LUFS）とトゥルーピーク（dBTP）、黒い区間、止まった区間、無音の区間、"
+        "動画全体を読み通して数えたデコードのエラー（decode_errors: count と最初の数行。1 件でもあれば problems に入れて ok を false にする）を調べ、"
         "問題の一覧（problems）と合否（ok）を返す。別のプロセスで動くので GUI は止まらない（最長 9 分）。"
         "file.encoder_signature は x264 / x265 の署名で、GPU（AMF）で書いたはずのファイルに x264 と出たら CPU で書かれている。"
         "目標値は target_lufs（既定 -14）・true_peak_max（既定 -1.0）で変えられる");

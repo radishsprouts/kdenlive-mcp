@@ -103,6 +103,69 @@ bool projectLoading()
     return doc && doc->loading;
 }
 
+namespace {
+/** 読み込みの進み具合（今の段の記録）。GUI のスレッドだけが触る */
+struct LoadingState
+{
+    QString stage;
+    QString current;
+    int total{0};
+    int done{0};
+};
+LoadingState &loadingState()
+{
+    static LoadingState state;
+    return state;
+}
+} // namespace
+
+void connectLoadingProgress()
+{
+    static bool connected = false;
+    if (connected || !pCore) {
+        return;
+    }
+    connected = true;
+    QObject::connect(
+        pCore.get(), &Core::loadingMessageNewStage, qApp,
+        [](const QString &message, int max) {
+            LoadingState &s = loadingState();
+            if (!message.isEmpty()) {
+                s.stage = message;
+            }
+            if (max > -1) {
+                s.total = max;
+                s.done = 0;
+                s.current.clear();
+            }
+        },
+        Qt::DirectConnection);
+    QObject::connect(pCore.get(), &Core::loadingMessageIncrease, qApp, []() { loadingState().done++; }, Qt::DirectConnection);
+    QObject::connect(pCore.get(), &Core::loadingMessageHide, qApp, []() { loadingState() = LoadingState(); }, Qt::DirectConnection);
+}
+
+void setLoadingCurrentItem(const QString &name)
+{
+    loadingState().current = name;
+}
+
+QJsonObject loadingProgressJson()
+{
+    QJsonObject o;
+    if (!projectLoading()) {
+        return o;
+    }
+    const LoadingState &s = loadingState();
+    const int total = qMax(s.total, 0);
+    const int done = qBound(0, s.done, total > 0 ? total : s.done);
+    o.insert(QStringLiteral("percent"), total > 0 ? qMin(100, done * 100 / total) : 0);
+    o.insert(QStringLiteral("done"), done);
+    o.insert(QStringLiteral("total"), total);
+    o.insert(QStringLiteral("current"), s.current);
+    o.insert(QStringLiteral("stage"), s.stage);
+    return o;
+}
+
 ToolResult dialogOpenResult()
 {
     const QJsonObject info = dialogInfo();

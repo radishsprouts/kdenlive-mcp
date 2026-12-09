@@ -54,6 +54,149 @@ bool mediaJobsRunning()
     return false;
 }
 
+namespace {
+struct MediaJobKind
+{
+    AbstractTask::JOBTYPE type;
+    const char *label;
+    bool recreatable; // 止めても、必要になった時に作り直される（サムネイル・波形・キャッシュ）
+};
+
+const QList<MediaJobKind> &mediaJobKinds()
+{
+    static const QList<MediaJobKind> kinds = {
+        {AbstractTask::PROXYJOB, "プロキシの作成", false},
+        {AbstractTask::CUTJOB, "切り出し", false},
+        {AbstractTask::STABILIZEJOB, "手ぶれ補正の解析", false},
+        {AbstractTask::TRANSCODEJOB, "変換", false},
+        {AbstractTask::FILTERCLIPJOB, "クリップの解析（エフェクト）", false},
+        {AbstractTask::THUMBJOB, "サムネイルの作成", true},
+        {AbstractTask::ANALYSECLIPJOB, "クリップの解析", false},
+        {AbstractTask::LOADJOB, "素材の読み込み", false},
+        {AbstractTask::AUDIOTHUMBJOB, "音の波形の作成", true},
+        {AbstractTask::SPEEDJOB, "速度変更", false},
+        {AbstractTask::CACHEJOB, "キャッシュの作成", true},
+        {AbstractTask::MASKJOB, "マスクの作成", false},
+        {AbstractTask::MELTJOB, "melt の処理", false},
+    };
+    return kinds;
+}
+} // namespace
+
+QJsonArray runningJobsJson(bool *onlyRecreatable)
+{
+    QJsonArray jobs;
+    bool recreatableOnly = true;
+    auto addSimple = [&](const QString &kind, const QString &label, const QString &how, bool wait) {
+        QJsonObject o;
+        o.insert(QStringLiteral("kind"), kind);
+        o.insert(QStringLiteral("label"), label);
+        o.insert(wait ? QStringLiteral("wait_with") : QStringLiteral("abort_with"), how);
+        o.insert(QStringLiteral("recreatable"), false);
+        jobs.append(o);
+        recreatableOnly = false;
+    };
+    if (renderJobsRunning()) {
+        addSimple(QStringLiteral("render"), QStringLiteral("書き出し"), QStringLiteral("render_wait で待つか render_abort で止める"), true);
+    }
+    if (analysisJobsRunning()) {
+        addSimple(QStringLiteral("analysis"), QStringLiteral("解析・文字起こし"), QStringLiteral("analysis_wait で待つか analysis_abort で止める"), true);
+    }
+    if (ttsJobsRunning()) {
+        addSimple(QStringLiteral("tts"), QStringLiteral("VOICEVOX の読み上げ"), QStringLiteral("tts_wait で待つ"), true);
+    }
+    if (frameJobsRunning()) {
+        addSimple(QStringLiteral("frame_render"), QStringLiteral("フレームの描画（frame_preview・contact_sheet）"), QStringLiteral("数秒で終わる"), true);
+    }
+    if (pCore && pCore->projectItemModel()) {
+        const QStringList ids = [&] {
+            QStringList l;
+            for (const QString &id : pCore->projectItemModel()->getAllClipIds()) {
+                l << id;
+            }
+            return l;
+        }();
+        for (const QString &id : ids) {
+            const ObjectId owner(KdenliveObjectType::BinClip, id.toInt(), QUuid());
+            if (!pCore->taskManager.hasPendingJob(owner)) {
+                continue;
+            }
+            auto clip = pCore->projectItemModel()->getClipByBinID(id);
+            const QString name = clip ? clip->clipName() : id;
+            bool found = false;
+            for (const MediaJobKind &k : mediaJobKinds()) {
+                if (!pCore->taskManager.hasPendingJob(owner, k.type)) {
+                    continue;
+                }
+                found = true;
+                QJsonObject o;
+                o.insert(QStringLiteral("kind"), QString::fromLatin1("media_job"));
+                o.insert(QStringLiteral("label"), QString::fromUtf8(k.label));
+                o.insert(QStringLiteral("target"), name);
+                o.insert(QStringLiteral("bin_id"), id);
+                o.insert(QStringLiteral("wait_with"), QStringLiteral("media_job_wait で待つ"));
+                o.insert(QStringLiteral("recreatable"), k.recreatable);
+                jobs.append(o);
+                if (!k.recreatable) {
+                    recreatableOnly = false;
+                }
+            }
+            if (!found) {
+                // 種類を特定できない（止まりかけのジョブ）。待てば消えるので、作り直せるものとは扱わない
+                QJsonObject o;
+                o.insert(QStringLiteral("kind"), QStringLiteral("media_job"));
+                o.insert(QStringLiteral("label"), QStringLiteral("素材のジョブ（終わりかけ）"));
+                o.insert(QStringLiteral("target"), name);
+                o.insert(QStringLiteral("bin_id"), id);
+                o.insert(QStringLiteral("wait_with"), QStringLiteral("media_job_wait で待つ"));
+                o.insert(QStringLiteral("recreatable"), false);
+                jobs.append(o);
+                recreatableOnly = false;
+            }
+        }
+    }
+    if (onlyRecreatable) {
+        *onlyRecreatable = recreatableOnly;
+    }
+    return jobs;
+}
+
+QString runningJobsText(const QJsonArray &jobs)
+{
+    QStringList parts;
+    for (const QJsonValue &v : jobs) {
+        const QJsonObject o = v.toObject();
+        QString text = o.value(QStringLiteral("label")).toString();
+        if (!o.value(QStringLiteral("target")).toString().isEmpty()) {
+            text += QStringLiteral("（%1）").arg(o.value(QStringLiteral("target")).toString());
+        }
+        const QString how = o.value(QStringLiteral("wait_with")).toString(o.value(QStringLiteral("abort_with")).toString());
+        if (!how.isEmpty()) {
+            text += QStringLiteral("［%1］").arg(how);
+        }
+        parts << text;
+    }
+    return parts.join(QStringLiteral("、"));
+}
+
+int stopRecreatableMediaJobs()
+{
+    int stopped = 0;
+    if (!pCore || !pCore->projectItemModel()) {
+        return 0;
+    }
+    for (const QString &id : pCore->projectItemModel()->getAllClipIds()) {
+        const ObjectId owner(KdenliveObjectType::BinClip, id.toInt(), QUuid());
+        for (const MediaJobKind &k : mediaJobKinds()) {
+            if (k.recreatable && pCore->taskManager.hasPendingJob(owner, k.type)) {
+                pCore->taskManager.discardJobs(owner, k.type);
+                ++stopped;
+            }
+        }
+    }
+    return stopped;
+}
+
 /** 素材の読み込みなどのジョブが全部終わるまで、イベントを回しながら待つ。
  *  プロファイルの変更はジョブを全部止めるが、読み込み中のジョブは画面のスレッドの応答を待っているので、
  *  ここで待たずに止めようとすると固まる（TaskManager::slotCancelJobs が実行中のジョブの終わりを待つため） */
@@ -290,8 +433,12 @@ ToolResult projectSetProfile(const QJsonObject &args)
         return ToolResult::ok(data, QStringLiteral("すでにそのプロファイルです（何もしませんでした）"));
     }
     if (frameJobsRunning()) {
+        QJsonObject busyInfo;
+        busyInfo.insert(QStringLiteral("retry_after_seconds"), 2);
+        busyInfo.insert(QStringLiteral("jobs"), runningJobsJson());
         return ToolResult::fail(
-            Code::Busy, QStringLiteral("frame_preview・contact_sheet がフレームを描いている最中です。2 秒ほど待ってから同じ呼び出しをやり直してください"));
+            Code::Busy, QStringLiteral("frame_preview・contact_sheet がフレームを描いている最中です。2 秒ほど待ってから同じ呼び出しをやり直してください"),
+            busyInfo);
     }
     if (!waitTasksIdle(60000)) {
         return ToolResult::fail(

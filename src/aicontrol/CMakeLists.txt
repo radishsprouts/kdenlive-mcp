@@ -4,6 +4,7 @@
 set(kdenlive_SRCS
   ${kdenlive_SRCS}
   aicontrol/aicontrolserver.cpp
+  aicontrol/beats.cpp
   aicontrol/mcpdispatcher.cpp
   aicontrol/mcphttpserver.cpp
   aicontrol/relaytoken.cpp

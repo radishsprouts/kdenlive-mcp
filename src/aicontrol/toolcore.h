@@ -118,6 +118,29 @@ void registerExtraMiscTools(ToolRegistry &registry);
 /** ffmpeg / ffprobe の実行ファイル。設定のパス → Kdenlive の隣 → PATH の順に探す。見つからなければ空 */
 QString findMediaTool(const QString &configured, const QString &name);
 
+/** 素材ファイルを ffprobe で調べた結果（contact_sheet の path 指定が使う） */
+struct MediaProbeInfo
+{
+    bool ok{false};
+    QString error;
+    double duration{0};
+    bool hasVideo{false};
+    bool hasAudio{false};
+    int displayWidth{0}; // 回転を考えた表示の大きさ（映像が無ければ 0）
+    int displayHeight{0};
+};
+/** ffprobe で素材ファイルを調べる（別のプロセス。GUI は止まらない）。done は GUI のスレッドで呼ばれる */
+void probeMedia(const QString &path, std::function<void(const MediaProbeInfo &)> done);
+/** path か bin_id（プロジェクトのビンのクリップ）から素材のフルパスを決める。決められなければ fail を入れて false */
+bool resolveMediaPath(const QJsonObject &args, QString &path, ToolResult &fail);
+
+/** プロジェクトの読み込みの進み具合（kdenlive_status の project.loading_progress）。読み込み中でなければ空のオブジェクト */
+QJsonObject loadingProgressJson();
+/** 読み込みで今読んでいる素材の名前を記録する（bin/projectitemmodel.cpp の読み込みの繰り返しから呼ぶ） */
+void setLoadingCurrentItem(const QString &name);
+/** 読み込みの進み具合の記録を始める（窓口の起動時に 1 回。Core のシグナルへつなぐ） */
+void connectLoadingProgress();
+
 /**
  * 素材の解析ジョブ（analyze_silence / analyze_speech / analyze_scenes / analyze_loudness / transcribe）を開始し、
  * wait_seconds まで待って reply を呼ぶ。終わらなければ job_id と進み具合を返す（analysis_wait で待つ）。
@@ -200,6 +223,15 @@ bool analysisJobsRunning();
 bool ttsJobsRunning();
 /** 素材のジョブ（プロキシ・変換・切り出し・手ぶれ補正・波形など）が動いているか */
 bool mediaJobsRunning();
+/**
+ * 動いているジョブの一覧（断る時に、理由の対象を構造化して返すのに使う）。各項目は {kind, label, target（素材の名前）, bin_id, wait_with / abort_with,
+ * recreatable}。 onlyRecreatable には、一覧の全部が「止めても後で作り直せるジョブ（サムネイル・波形・キャッシュ）」だけかを入れる
+ */
+QJsonArray runningJobsJson(bool *onlyRecreatable = nullptr);
+/** 一覧の文章（「書き出し、サムネイルの作成（clip.mp4）」のように） */
+QString runningJobsText(const QJsonArray &jobs);
+/** 後で作り直せる素材のジョブ（サムネイル・波形・キャッシュ）を止める。止めた数を返す */
+int stopRecreatableMediaJobs();
 /** 素材の読み込みなどのジョブが終わるまでイベントを回して待つ。ms 以内に終わらなければ
  * false。プロジェクトを閉じる前に呼ぶ（読み込み中のジョブは画面のスレッドの応答を待つので、待たずに閉じると固まる） */
 bool waitTasksIdle(int ms);

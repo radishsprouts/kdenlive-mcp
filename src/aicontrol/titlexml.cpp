@@ -11,6 +11,8 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QSvgRenderer>
 #include <QTextDocument>
 #include <QTextOption>
@@ -560,6 +562,172 @@ QString buildTitleXml(const TitleSpec &spec, int durationFrames, QString *usedFo
     QDomElement bg = doc.createElement(QStringLiteral("background"));
     bg.setAttribute(QStringLiteral("color"), QStringLiteral("0,0,0,0"));
     root.appendChild(bg);
+    return doc.toString();
+}
+
+namespace {
+const QString SpecAttribute = QStringLiteral("aicontrol-spec");
+
+void putColor(QJsonObject &o, const QString &key, const QColor &c)
+{
+    if (c.isValid()) {
+        o.insert(key, c.name(QColor::HexArgb));
+    }
+}
+
+void getColor(const QJsonObject &o, const QString &key, QColor &c)
+{
+    if (o.contains(key)) {
+        c = QColor(o.value(key).toString());
+    }
+}
+
+QJsonObject specToJson(const TitleSpec &s)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("text"), s.text);
+    o.insert(QStringLiteral("subtext"), s.subtext);
+    o.insert(QStringLiteral("style"), s.style);
+    o.insert(QStringLiteral("font"), s.font);
+    o.insert(QStringLiteral("weight"), s.weight);
+    o.insert(QStringLiteral("fontSize"), s.fontSize);
+    o.insert(QStringLiteral("italic"), s.italic);
+    o.insert(QStringLiteral("underline"), s.underline);
+    o.insert(QStringLiteral("letterSpacing"), s.letterSpacing);
+    putColor(o, QStringLiteral("color"), s.color);
+    putColor(o, QStringLiteral("outlineColor"), s.outlineColor);
+    o.insert(QStringLiteral("outlineWidth"), s.outlineWidth);
+    o.insert(QStringLiteral("shadow"), s.shadow);
+    putColor(o, QStringLiteral("shadowColor"), s.shadowColor);
+    o.insert(QStringLiteral("shadowBlur"), s.shadowBlur);
+    o.insert(QStringLiteral("shadowX"), s.shadowX);
+    o.insert(QStringLiteral("shadowY"), s.shadowY);
+    o.insert(QStringLiteral("band"), s.band);
+    putColor(o, QStringLiteral("bandColor"), s.bandColor);
+    o.insert(QStringLiteral("align"), s.align);
+    o.insert(QStringLiteral("x"), s.x);
+    o.insert(QStringLiteral("y"), s.y);
+    o.insert(QStringLiteral("centerX"), s.centerX);
+    o.insert(QStringLiteral("centerY"), s.centerY);
+    o.insert(QStringLiteral("gradient"), s.gradient);
+    o.insert(QStringLiteral("typewriter"), s.typewriter);
+    o.insert(QStringLiteral("rotation"), s.rotation);
+    o.insert(QStringLiteral("viewStart"), s.viewStart);
+    o.insert(QStringLiteral("viewEnd"), s.viewEnd);
+    QJsonArray items;
+    for (const TitleItem &it : s.items) {
+        QJsonObject i;
+        i.insert(QStringLiteral("type"), it.type);
+        i.insert(QStringLiteral("x"), it.x);
+        i.insert(QStringLiteral("y"), it.y);
+        i.insert(QStringLiteral("w"), it.w);
+        i.insert(QStringLiteral("h"), it.h);
+        putColor(i, QStringLiteral("color"), it.color);
+        putColor(i, QStringLiteral("penColor"), it.penColor);
+        i.insert(QStringLiteral("penWidth"), it.penWidth);
+        i.insert(QStringLiteral("gradient"), it.gradient);
+        i.insert(QStringLiteral("radius"), it.radius);
+        i.insert(QStringLiteral("url"), it.url);
+        i.insert(QStringLiteral("rotation"), it.rotation);
+        items.append(i);
+    }
+    o.insert(QStringLiteral("items"), items);
+    return o;
+}
+
+void specFromJson(const QJsonObject &o, TitleSpec &s)
+{
+    s.text = o.value(QStringLiteral("text")).toString();
+    s.subtext = o.value(QStringLiteral("subtext")).toString();
+    s.style = o.value(QStringLiteral("style")).toString(QStringLiteral("lower_third"));
+    s.font = o.value(QStringLiteral("font")).toString();
+    s.weight = o.value(QStringLiteral("weight")).toInt(-1);
+    s.fontSize = o.value(QStringLiteral("fontSize")).toInt(-1);
+    s.italic = o.value(QStringLiteral("italic")).toInt(-1);
+    s.underline = o.value(QStringLiteral("underline")).toInt(-1);
+    s.letterSpacing = o.value(QStringLiteral("letterSpacing")).toInt(-1000);
+    getColor(o, QStringLiteral("color"), s.color);
+    getColor(o, QStringLiteral("outlineColor"), s.outlineColor);
+    s.outlineWidth = o.value(QStringLiteral("outlineWidth")).toDouble(-1.0);
+    s.shadow = o.value(QStringLiteral("shadow")).toInt(-1);
+    getColor(o, QStringLiteral("shadowColor"), s.shadowColor);
+    s.shadowBlur = o.value(QStringLiteral("shadowBlur")).toInt(-1);
+    s.shadowX = o.value(QStringLiteral("shadowX")).toInt(-1000);
+    s.shadowY = o.value(QStringLiteral("shadowY")).toInt(-1000);
+    s.band = o.value(QStringLiteral("band")).toInt(-1);
+    getColor(o, QStringLiteral("bandColor"), s.bandColor);
+    s.align = o.value(QStringLiteral("align")).toString();
+    s.x = o.value(QStringLiteral("x")).toInt(-100000);
+    s.y = o.value(QStringLiteral("y")).toInt(-100000);
+    s.centerX = o.value(QStringLiteral("centerX")).toBool(false);
+    s.centerY = o.value(QStringLiteral("centerY")).toBool(false);
+    s.gradient = o.value(QStringLiteral("gradient")).toString();
+    s.typewriter = o.value(QStringLiteral("typewriter")).toString();
+    s.rotation = o.value(QStringLiteral("rotation")).toDouble(0.0);
+    s.viewStart = o.value(QStringLiteral("viewStart")).toString();
+    s.viewEnd = o.value(QStringLiteral("viewEnd")).toString();
+    s.items.clear();
+    for (const QJsonValue &v : o.value(QStringLiteral("items")).toArray()) {
+        const QJsonObject i = v.toObject();
+        TitleItem it;
+        it.type = i.value(QStringLiteral("type")).toString(QStringLiteral("rect"));
+        it.x = i.value(QStringLiteral("x")).toDouble(0);
+        it.y = i.value(QStringLiteral("y")).toDouble(0);
+        it.w = i.value(QStringLiteral("w")).toDouble(100);
+        it.h = i.value(QStringLiteral("h")).toDouble(100);
+        getColor(i, QStringLiteral("color"), it.color);
+        getColor(i, QStringLiteral("penColor"), it.penColor);
+        it.penWidth = i.value(QStringLiteral("penWidth")).toDouble(0);
+        it.gradient = i.value(QStringLiteral("gradient")).toString();
+        it.radius = i.value(QStringLiteral("radius")).toDouble(0);
+        it.url = i.value(QStringLiteral("url")).toString();
+        it.rotation = i.value(QStringLiteral("rotation")).toDouble(0);
+        s.items.append(it);
+    }
+}
+} // namespace
+
+QString embedTitleSpec(const QString &xml, const TitleSpec &spec)
+{
+    if (!spec.templateXml.isEmpty() || xml.isEmpty()) {
+        return xml;
+    }
+    QDomDocument doc;
+    if (!doc.setContent(xml)) {
+        return xml;
+    }
+    doc.documentElement().setAttribute(SpecAttribute, QString::fromUtf8(QJsonDocument(specToJson(spec)).toJson(QJsonDocument::Compact)));
+    return doc.toString();
+}
+
+bool extractTitleSpec(const QString &xml, TitleSpec &spec)
+{
+    QDomDocument doc;
+    if (!doc.setContent(xml) || !doc.documentElement().hasAttribute(SpecAttribute)) {
+        return false;
+    }
+    const QJsonDocument json = QJsonDocument::fromJson(doc.documentElement().attribute(SpecAttribute).toUtf8());
+    if (!json.isObject()) {
+        return false;
+    }
+    specFromJson(json.object(), spec);
+    return true;
+}
+
+QString updateEmbeddedTexts(const QString &xml, const QString &text, const QString &subtext, bool setText, bool setSubtext)
+{
+    QDomDocument doc;
+    if (!doc.setContent(xml) || !doc.documentElement().hasAttribute(SpecAttribute)) {
+        return xml;
+    }
+    QJsonObject o = QJsonDocument::fromJson(doc.documentElement().attribute(SpecAttribute).toUtf8()).object();
+    if (setText) {
+        o.insert(QStringLiteral("text"), text);
+    }
+    if (setSubtext) {
+        o.insert(QStringLiteral("subtext"), subtext);
+    }
+    doc.documentElement().setAttribute(SpecAttribute, QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
     return doc.toString();
 }
 

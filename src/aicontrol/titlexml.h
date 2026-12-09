@@ -5,6 +5,7 @@
 #pragma once
 
 #include <QColor>
+#include <QJsonObject>
 #include <QList>
 #include <QString>
 #include <QStringList>
@@ -80,6 +81,9 @@ struct TitleSpec
     QString align;  // left / center / right。空でスタイルの既定
     int x{-100000}; // 文字の左上の座標（画面の左上が 0,0）。未指定は自動
     int y{-100000};
+    /** true なら、文字の外接矩形の中心が画面の中心に来るように x / y を決める（組み立ての後に tools_title が測って補正する） */
+    bool centerX{false};
+    bool centerY{false};
 };
 
 /** 日本語の既定フォントを選ぶ。Noto Sans JP があればそれ、無ければ Yu Gothic UI / Meiryo / MS Gothic の順。指定があればそれを返す（無くてもそのまま） */
@@ -90,5 +94,14 @@ QString resolveTitleFont(const QString &requested);
  * usedFont には実際に使うフォントの名前を入れる（任意）。
  */
 QString buildTitleXml(const TitleSpec &spec, int durationFrames, QString *usedFont, QString *error);
+
+/**
+ * title_edit が「渡した項目だけ変える」ために、組み立てに使った入力（TitleSpec）を xml の根の属性へ埋め込む・取り出す。
+ * テンプレートから作ったタイトル（templateXml を使うもの）は埋め込まない。Kdenlive のタイトラーで直したタイトルは属性が消えるので取り出せない
+ */
+QString embedTitleSpec(const QString &xml, const TitleSpec &spec);
+bool extractTitleSpec(const QString &xml, TitleSpec &spec);
+/** 埋め込んだ入力の text / subtext だけを書き換える（texts による文字の置き換えの後に呼ぶ）。埋め込みが無ければ何もしない */
+QString updateEmbeddedTexts(const QString &xml, const QString &text, const QString &subtext, bool setText, bool setSubtext);
 
 } // namespace AiControl

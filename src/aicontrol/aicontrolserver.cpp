@@ -44,6 +44,7 @@ AiControlServer::AiControlServer(QObject *parent)
     info.port = port;
 
     cleanupAiTemp();
+    connectLoadingProgress();
 
     const QString token = RelayToken::generate();
     m_http = new McpHttpServer(token, this);

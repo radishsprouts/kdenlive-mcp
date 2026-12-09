@@ -305,6 +305,19 @@ target_link_libraries(kdenliveLib PUBLIC KDAB::kddockwidgets)
 
 target_link_libraries(kdenliveLib PUBLIC FFmpeg::FFmpeg)
 
+# 拍の検出（AI 制御の analyze_beats）。aubio が見つかれば使う。無ければ analyze_beats は NOT_READY を返す
+find_path(AUBIO_INCLUDE_DIR NAMES aubio/aubio.h)
+# 静的ライブラリ（libaubio.a）は fftw3f などに依存するので、DLL の import ライブラリ（aubio.dll.a）を先に探す
+find_library(AUBIO_LIBRARY NAMES aubio.dll.a aubio libaubio)
+if(AUBIO_INCLUDE_DIR AND AUBIO_LIBRARY)
+    message(STATUS "aubio: ${AUBIO_LIBRARY}")
+    target_compile_definitions(kdenliveLib PRIVATE HAVE_AUBIO)
+    target_include_directories(kdenliveLib SYSTEM PRIVATE ${AUBIO_INCLUDE_DIR})
+    target_link_libraries(kdenliveLib PUBLIC ${AUBIO_LIBRARY})
+else()
+    message(STATUS "aubio: not found (analyze_beats is disabled)")
+endif()
+
 if(WIN32)
     target_link_libraries(kdenliveLib PUBLIC d3d11 d3dcompiler advapi32)
 endif()

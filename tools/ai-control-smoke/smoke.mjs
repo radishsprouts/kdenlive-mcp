@@ -254,7 +254,7 @@ async function main() {
     'render_abort', 'qc_check',
     // 解析と文字起こし
     'media_probe', 'analyze_silence', 'analyze_speech', 'analyze_scenes', 'analyze_loudness', 'transcribe', 'transcribe_wait', 'analysis_wait',
-    'analysis_abort', 'audio_duck',
+    'analysis_abort', 'audio_duck', 'analyze_beats', 'transcript_search',
     // 追加のツール
     'action_list', 'action_trigger', 'project_set_profile', 'project_set_proxy', 'project_notes', 'sequence_create', 'sequence_list', 'sequence_open',
     'bin_folder_add', 'bin_rename', 'media_delete', 'media_set_property', 'media_proxy', 'media_transcode', 'media_cut_to_file', 'media_add_slideshow',
@@ -724,7 +724,10 @@ async function main() {
   const longJob = await expectOk('render (全体・中止の試験)', 'render', { output: longOut, encoder: 'cpu' }, (d) => (d.job_id ? null : JSON.stringify(d)));
   const waitShort = await expectOk('render_wait (timeout 1 秒は途中経過を返す)', 'render_wait', { job_id: longJob.data.job_id, timeout: 1 }, (d) =>
     d.state === 'running' && typeof d.progress === 'number' ? null : `state=${d.state}（全体の書き出しが 1 秒以内に終わった）`);
-  await expectError('app_quit (書き出し中は拒否)', 'app_quit', {}, 'FAILED');
+  const quitRefused = await expectError('app_quit (書き出し中は拒否)', 'app_quit', {}, 'FAILED');
+  record('app_quit の断りに、残っているジョブの一覧（種類・ラベル・待つ／止める方法）がある',
+    (quitRefused.data.jobs ?? []).some((j) => j.kind === 'render' && j.label && j.wait_with && j.recreatable === false),
+    JSON.stringify(quitRefused.data.jobs ?? null).slice(0, 300));
   await expectOk('render_abort', 'render_abort', { job_id: longJob.data.job_id }, null);
   await expectError('render_wait (中止した書き出し)', 'render_wait', { job_id: longJob.data.job_id }, 'FAILED');
   const aborted = await call('render_wait', { job_id: longJob.data.job_id });
@@ -881,9 +884,228 @@ async function main() {
     const abortState = await call('analysis_wait', { job_id: abortJob.data.job_id, timeout: 0 });
     record('中止した解析の state は aborted', abortState.data.state === 'aborted', `state=${abortState.data.state}`);
     await expectOk('中止の後は次の解析を受け付ける', 'analyze_silence', { path: w6.voice }, (d) => (d.state === 'finished' ? null : JSON.stringify(d).slice(0, 200)));
+    // ---- transcript_search（足した 10 件の 3） ----
+    const firstSeg = (tr.data.segments ?? [])[0];
+    if (firstSeg?.text) {
+      const probeWord = Array.from(firstSeg.text).slice(0, 2).join('');
+      const byResult = await expectOk('transcript_search (result_path の JSON)', 'transcript_search', { path: tr.data.result_path, query: probeWord, context_seconds: 5 }, (d) => {
+        const m = (d.matches ?? [])[0];
+        if (!m) return `ヒットが無い（query=${probeWord}）`;
+        if (typeof m.start !== 'number' || typeof m.end !== 'number' || !m.text.includes(probeWord)) return JSON.stringify(m).slice(0, 200);
+        if (!('context_after' in m) || !('context_before' in m)) return 'context が無い';
+        return null;
+      });
+      record('transcript_search の語ごとの時刻（words）が付く', Array.isArray((byResult.data.matches ?? [])[0]?.words) && byResult.data.matches[0].words.length > 0, JSON.stringify((byResult.data.matches ?? [])[0]?.words ?? null).slice(0, 160));
+      await expectOk('transcript_search (素材のパス)', 'transcript_search', { path: jaWav, query: probeWord }, (d) => ((d.matches ?? []).length >= 1 ? null : `ヒットが無い ${JSON.stringify(d).slice(0, 200)}`));
+      if (tr.data.job_id) {
+        await expectOk('transcript_search (job_id)', 'transcript_search', { job_id: tr.data.job_id, query: probeWord }, (d) => ((d.matches ?? []).length >= 1 ? null : JSON.stringify(d).slice(0, 200)));
+      }
+      await expectOk('transcript_search (区間で絞ると外の語は出ない)', 'transcript_search', { path: jaWav, query: probeWord, start: firstSeg.end + 0.01, end: firstSeg.end + 0.5 }, (d) =>
+        (d.matches ?? []).every((m) => m.end >= firstSeg.end) ? null : JSON.stringify(d.matches).slice(0, 200));
+      await expectOk('transcript_search (ヒットなしは 0 件で成功)', 'transcript_search', { path: tr.data.result_path, query: 'この言葉は絶対に出ない__zzz' }, (d) => (d.count === 0 && d.total_matches === 0 ? null : JSON.stringify(d).slice(0, 200)));
+    } else {
+      record('transcript_search の前提（文字起こしに字幕がある）', false, 'segments が空');
+    }
+    await expectError('transcript_search (正規表現が不正は BAD_ARGUMENT)', 'transcript_search', { path: tr.data.result_path, query: '(' }, 'BAD_ARGUMENT');
+    await expectError('transcript_search (query なしは BAD_ARGUMENT)', 'transcript_search', { path: tr.data.result_path }, 'BAD_ARGUMENT');
+    await expectError('transcript_search (job_id も path も無いと BAD_ARGUMENT)', 'transcript_search', { query: 'a' }, 'BAD_ARGUMENT');
+    await expectError('transcript_search (無い job_id は NOT_FOUND)', 'transcript_search', { job_id: 'analysis-9999', query: 'a' }, 'NOT_FOUND');
+    await expectError('transcript_search (文字起こしでない JSON は BAD_ARGUMENT)', 'transcript_search', { path: join(workDir, 'save', 'smoke.kdenlive.json'), query: 'a' }, 'BAD_ARGUMENT');
   } else {
     record('transcribe (日本語の音声)', false, `試験用の音声が無い: ${jaWav}`);
   }
+
+  // ================= 足した 10 件（kdenlive-mcp-gaps） =================
+  console.log('\n--- 足した 10 件 ---');
+  const gp = (file) => join(workDir, file);
+  const pngSize = (buf) => ({ width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) });
+  /** PNG を ffmpeg で生の RGBA に直す */
+  const rgbaOf = (file, w, h) => {
+    const raw = execFileSync(ffmpeg, ['-v', 'error', '-i', file, '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'], { maxBuffer: 1 << 28 });
+    return { raw, w, h };
+  };
+  /** 明るさ（最大チャンネル）がしきい値を超える画素の外接矩形 */
+  const brightBounds = ({ raw, w, h }, threshold = 60) => {
+    let x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const i = (y * w + x) * 4;
+        if (Math.max(raw[i], raw[i + 1], raw[i + 2]) > threshold) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+      }
+    }
+    return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+  };
+
+  // ---- 1. contact_sheet を素材ファイルに（path / bin_id） ----
+  const csFile = await expectOk('contact_sheet (path の素材ファイル。4 枚・2 列)', 'contact_sheet', { path: w6.gaps, start: 2, end: 10, count: 4, columns: 2 }, (d, r) => {
+    if (r.images.length !== 1 || !isPng(r.images[0])) return '画像が 1 枚の PNG でない';
+    if (d.cells?.length !== 4 || d.columns !== 2 || d.rows !== 2) return `並びが想定と違う: ${JSON.stringify({ r: d.rows, c: d.columns, n: d.cells?.length })}`;
+    if (d.width > 960 || d.height > 960) return `長辺が 960 を超えた: ${d.width}x${d.height}`;
+    return null;
+  });
+  record('contact_sheet (path) の時刻はファイルの秒（2〜10 秒の等間隔）', (csFile.data.cells ?? []).length === 4 && (csFile.data.cells ?? []).every((c) => {
+    const t = c.time ?? c.seconds ?? c.position;
+    return typeof t === 'number' && t >= 1.9 && t <= 10.1;
+  }), JSON.stringify((csFile.data.cells ?? [])[0] ?? null));
+  await expectOk('contact_sheet (bin_id・labels なし・jpeg)', 'contact_sheet', { bin_id: binOf('w6-gaps'), count: 3, labels: false, format: 'jpeg' }, (d) => (d.cells?.length === 3 ? null : JSON.stringify(d).slice(0, 200)));
+  const csSave = gp('gap-sheet.png');
+  await expectOk('contact_sheet (path と output)', 'contact_sheet', { path: w6.gaps, count: 4, output: csSave }, () => (existsSync(csSave) ? null : '保存されていない'));
+  await expectError('contact_sheet (path で start_frame は BAD_ARGUMENT)', 'contact_sheet', { path: w6.gaps, start_frame: 10 }, 'BAD_ARGUMENT');
+  await expectError('contact_sheet (path の素材が無いと NOT_FOUND)', 'contact_sheet', { path: gp('nothing.mp4') }, 'NOT_FOUND');
+  await expectError('contact_sheet (path の区間が長さを超えると BAD_ARGUMENT)', 'contact_sheet', { path: w6.gaps, start: 0, end: 99999 }, 'BAD_ARGUMENT');
+  if (existsSync(longPath)) {
+    const t0 = Date.now();
+    const csLong = await expectOk('contact_sheet (4 時間超の録画の中ほど。6 枚)', 'contact_sheet', { path: longPath, start: 7200, end: 7800, count: 6, columns: 3 }, (d) =>
+      d.cells?.length === 6 ? null : JSON.stringify(d).slice(0, 200));
+    const sec = (Date.now() - t0) / 1000;
+    record('contact_sheet (長い録画) は 60 秒以内に返る（-ss を入力の前に置いて 1 コマずつ）', !csLong.isError && sec < 60, `${sec} 秒`);
+  }
+
+  // ---- 6. qc_check の decode_errors ----
+  const qcGood = await expectOk('qc_check (正常な素材は decode_errors が 0 件)', 'qc_check', { path: w6.gaps }, (d) =>
+    d.decode_errors && d.decode_errors.count === 0 && Array.isArray(d.decode_errors.first) ? null : JSON.stringify(d.decode_errors ?? null));
+  void qcGood;
+  const broken = gp('broken.mp4');
+  {
+    const bytes = Buffer.from(readFileSync(w6.gaps));
+    // 映像のデータの途中を潰す（先頭の moov・ftyp は残す）
+    for (let i = Math.floor(bytes.length * 0.4); i < Math.floor(bytes.length * 0.4) + 6000 && i < bytes.length; i += 1) bytes[i] = (i * 7919) & 0xff;
+    writeFileSync(broken, bytes);
+  }
+  const qcBad = await expectOk('qc_check (壊れた動画は decode_errors が 1 件以上)', 'qc_check', { path: broken }, (d) =>
+    d.decode_errors && d.decode_errors.count > 0 && d.decode_errors.first.length > 0 ? null : JSON.stringify(d.decode_errors ?? null));
+  record('qc_check (壊れた動画) は ok が false で problems にデコードのエラーがある', qcBad.data.ok === false && (qcBad.data.problems ?? []).some((p) => JSON.stringify(p).includes('デコード')), JSON.stringify(qcBad.data.problems ?? null).slice(0, 200));
+
+  // ---- 2. analyze_beats ----
+  const click = gp('click120.wav');
+  execFileSync(ffmpeg, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', "aevalsrc='sin(2*PI*1000*t)*lt(mod(t,0.5),0.04)*exp(-60*mod(t,0.5))':s=44100:d=24", click]);
+  const beats1 = await expectOk('analyze_beats (120 BPM のクリック音)', 'analyze_beats', { path: click }, (d) => {
+    if (!(Math.abs(d.bpm - 120) < 6 || Math.abs(d.bpm - 60) < 3 || Math.abs(d.bpm - 240) < 12)) return `bpm=${d.bpm}`;
+    if (!Array.isArray(d.beats) || d.beats.length < 12) return `拍が少ない: ${d.beats?.length}`;
+    if (!Array.isArray(d.downbeats) || d.downbeats.length < 2) return `小節の頭が少ない: ${d.downbeats?.length}`;
+    return null;
+  });
+  {
+    const bs = beats1.data.beats ?? [];
+    const offs = bs.map((b) => { const r = b % 0.5; return Math.min(r, 0.5 - r); }).sort((a, b) => a - b);
+    const median = offs.length ? offs[Math.floor(offs.length / 2)] : 9;
+    record('analyze_beats の拍は 0.5 秒の格子の近く（ずれの中央値 0.1 秒以内）', median <= 0.1, `中央値=${median} 件数=${bs.length}`);
+    record('analyze_beats の downbeats は beats の部分集合', (beats1.data.downbeats ?? []).every((t) => bs.includes(t)), '');
+  }
+  await expectOk('analyze_beats (同じ引数は再利用)', 'analyze_beats', { path: click }, (d) => (d.cached === true ? null : `cached=${d.cached}`));
+  await expectOk('analyze_beats (区間 4〜12 秒。時刻は素材のまま)', 'analyze_beats', { path: click, start: 4, end: 12 }, (d) =>
+    (d.beats ?? []).length >= 4 && d.beats.every((t) => t >= 3.9 && t <= 12.1) ? null : JSON.stringify(d.beats).slice(0, 200));
+  await expectOk('analyze_beats (limit で配列を絞る)', 'analyze_beats', { path: click, limit: 3 }, (d) => ((d.beats ?? []).length === 3 && d.truncated === true ? null : JSON.stringify(d).slice(0, 200)));
+  await expectError('analyze_beats (音声の無い素材は BAD_ARGUMENT)', 'analyze_beats', { path: w6.silent }, 'BAD_ARGUMENT');
+  await expectError('analyze_beats (引数なしは BAD_ARGUMENT)', 'analyze_beats', {}, 'BAD_ARGUMENT');
+  await expectError('analyze_beats (timeline: true でビンに無い素材は FAILED)', 'analyze_beats', { path: click, timeline: true, refresh: true }, 'FAILED');
+  {
+    const clickImport = await call('media_import', { paths: [click] });
+    const clickBin = (clickImport.data.clips ?? [])[0]?.bin_id;
+    const tl6 = (await call('track_list')).data.tracks ?? [];
+    const vTrack = tl6.find((t) => t.type === 'video');
+    const aTrack = tl6.find((t) => t.type === 'audio');
+    const clickIns = await expectOk('timeline_insert (クリック音を音声トラックの 0 秒へ)', 'timeline_insert', { bin_id: clickBin, track_id: aTrack?.track_id, mode: 'audio', position: 0 }, null);
+    await expectOk('timeline_insert (映像を 2 秒・5.25 秒へ)', 'timeline_insert', { bin_id: binOf('w6-gaps'), track_id: vTrack?.track_id, mode: 'video', position: 2, in: 0, out: 3.25 }, null);
+    await expectOk('timeline_insert (映像 2 つ目)', 'timeline_insert', { bin_id: binOf('w6-gaps'), track_id: vTrack?.track_id, mode: 'video', position: 5.25, in: 0, out: 2 }, null);
+    const al = await expectOk('analyze_beats (timeline: true。切れ目ごとのずれ)', 'analyze_beats', { bin_id: clickBin, timeline: true }, (d) => {
+      const t = d.timeline;
+      if (!t || !Array.isArray(t.cuts) || t.cuts.length < 3) return `cuts が少ない: ${JSON.stringify(t).slice(0, 200)}`;
+      return null;
+    });
+    const cuts = al.data.timeline?.cuts ?? [];
+    const cutAt2 = cuts.find((c) => Math.abs(c.time - 2) < 0.05);
+    record('analyze_beats (timeline) の 2 秒の切れ目は拍の近く（ずれ 0.12 秒以内）', !!cutAt2 && Math.abs(cutAt2.offset_seconds) <= 0.12, JSON.stringify(cutAt2 ?? null));
+    const cutOff = cuts.find((c) => Math.abs(c.time - 5.25) < 0.05);
+    record('analyze_beats (timeline) の 5.25 秒の切れ目は拍から約 0.25 秒ずれる', !!cutOff && Math.abs(Math.abs(cutOff.offset_seconds) - 0.25) <= 0.12, JSON.stringify(cutOff ?? null));
+    // クリック音が音声トラックに残ると、後の audio_duck の音量の測定に混ざる。確かめ終えたので消す
+    await expectOk('timeline_delete (クリック音を片付ける)', 'timeline_delete', { clip_ids: [clickIns.data.clips?.[0]?.clip_id] }, (d) => (d.deleted >= 1 ? null : 'deleted が 0'));
+  }
+
+  // ---- 5. frame_export の width / height ----
+  const feBase = gp('fe-size');
+  mkdirSync(feBase, { recursive: true });
+  const feCase = async (label, args, expectSize) => {
+    const file = join(feBase, `${label.replace(/\W+/g, '_')}.png`);
+    const r = await expectOk(`frame_export (${label})`, 'frame_export', { output: file, position: 0.5, ...args }, () => (existsSync(file) ? null : 'ファイルが無い'));
+    if (!r.isError && existsSync(file)) {
+      const size = pngSize(readFileSync(file));
+      record(`frame_export (${label}) の大きさ ${expectSize.width}x${expectSize.height}`, size.width === expectSize.width && size.height === expectSize.height, `${size.width}x${size.height}`);
+    }
+  };
+  await feCase('width だけ 640', { width: 640 }, { width: 640, height: 360 });
+  await feCase('height だけ 360', { height: 360 }, { width: 640, height: 360 });
+  await feCase('両方（比が同じ）', { width: 960, height: 540 }, { width: 960, height: 540 });
+  await expectError('frame_export (比が違う width と height は BAD_ARGUMENT)', 'frame_export', { output: join(feBase, 'bad.png'), position: 0.5, width: 640, height: 640 }, 'BAD_ARGUMENT');
+  await expectError('frame_export (width が範囲外は BAD_ARGUMENT)', 'frame_export', { output: join(feBase, 'bad2.png'), position: 0.5, width: 4 }, 'BAD_ARGUMENT');
+
+  // ---- 10. frame_preview の as_sheet ----
+  const manyTimes = Array.from({ length: 12 }, (_, i) => 0.5 + i * 0.5);
+  await expectOk('frame_preview (as_sheet で 12 枚を 1 枚に)', 'frame_preview', { positions: manyTimes, as_sheet: true, columns: 4 }, (d, r) => {
+    if (r.images.length !== 1 || !isPng(r.images[0])) return '画像が 1 枚の PNG でない';
+    return d.cells?.length === 12 ? null : `cells=${d.cells?.length} ${JSON.stringify(d).slice(0, 200)}`;
+  });
+  await expectError('frame_preview (as_sheet なしの 9 枚は今のまま BAD_ARGUMENT)', 'frame_preview', { positions: [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5] }, 'BAD_ARGUMENT');
+
+
+  // ---- 4・7. title の外接矩形・center・title_edit の部分更新 ----
+  {
+    const tl6 = (await call('track_list')).data.tracks ?? [];
+    const topV = tl6.filter((t) => t.type === 'video').pop();
+    const profile = (await call('kdenlive_status')).data.project?.profile ?? {};
+    const W = profile.width ?? 1280;
+    const H = profile.height ?? 720;
+    const tAdd = await expectOk('title_add (x・y に center。bounds を返す)', 'title_add', {
+      text: '中央のテスト', style: 'center_big', track_id: topV?.track_id, position: 40, duration: 2, x: 'center', y: 'center',
+      color: '#ffffff', outline_color: '#ff0000', outline_width: 4, shadow: false, band: false,
+    }, (d) => (d.bounds && ['x', 'y', 'w', 'h'].every((k) => typeof d.bounds[k] === 'number') ? null : JSON.stringify(d.bounds ?? null)));
+    const feTitle = join(feBase, 'title-center.png');
+    await expectOk('frame_export (タイトルの中央の確認用)', 'frame_export', { output: feTitle, position: 41 }, () => (existsSync(feTitle) ? null : 'ファイルが無い'));
+    const b = tAdd.data.bounds;
+    if (b && existsSync(feTitle)) {
+      const px = brightBounds(rgbaOf(feTitle, W, H));
+      record('title_add の bounds は書き出した画像の文字の外接矩形と 2px 以内で一致', !!px && Math.abs(px.x - b.x) <= 2 && Math.abs(px.y - b.y) <= 2 && Math.abs(px.w - b.w) <= 2 && Math.abs(px.h - b.h) <= 2,
+        `bounds=${JSON.stringify(b)} 画素=${JSON.stringify(px)}`);
+      record('x・y: center で外接矩形の中心が画面中心（2px 以内）', !!px && Math.abs(px.x + px.w / 2 - W / 2) <= 2 && Math.abs(px.y + px.h / 2 - H / 2) <= 2,
+        `中心=(${px ? px.x + px.w / 2 : null},${px ? px.y + px.h / 2 : null}) 画面中心=(${W / 2},${H / 2})`);
+    }
+    // title_edit: 文字だけ渡す → 色・縁取り・影・帯・位置の指定は今のまま
+    await expectOk('title_edit (text だけ渡す)', 'title_edit', { clip_id: tAdd.data.clip_id, text: '直した後の文字列' }, (d) =>
+      (d.bounds && d.bounds.w > 0 ? null : JSON.stringify(d.bounds ?? null)));
+    const feEdit = join(feBase, 'title-edit.png');
+    await expectOk('frame_export (title_edit の後)', 'frame_export', { output: feEdit, position: 41 }, () => (existsSync(feEdit) ? null : 'ファイルが無い'));
+    if (existsSync(feEdit)) {
+      const img = rgbaOf(feEdit, W, H);
+      const px = brightBounds(img);
+      record('title_edit (text だけ) の後も、外接矩形の中心は画面中心のまま（x・y: center が残る）', !!px && Math.abs(px.x + px.w / 2 - W / 2) <= 2 && Math.abs(px.y + px.h / 2 - H / 2) <= 2, JSON.stringify(px));
+      // 赤の縁取りが残っている（縁取りの色を渡していないのに消えない）
+      let red = 0;
+      for (let i = 0; i < img.raw.length; i += 4) if (img.raw[i] > 200 && img.raw[i + 1] < 60 && img.raw[i + 2] < 60) red += 1;
+      record('title_edit (text だけ) の後も赤い縁取りが残る', red > 50, `赤い画素=${red}`);
+    }
+    await expectOk('title_edit (color だけ渡すと文字色だけ変わり、縁取りは赤のまま)', 'title_edit', { clip_id: tAdd.data.clip_id, color: '#ffff00' }, null);
+    const feEdit2 = join(feBase, 'title-edit2.png');
+    await expectOk('frame_export (color の後)', 'frame_export', { output: feEdit2, position: 41 }, () => (existsSync(feEdit2) ? null : 'ファイルが無い'));
+    if (existsSync(feEdit2)) {
+      const img = rgbaOf(feEdit2, W, H);
+      let yellow = 0;
+      let red = 0;
+      for (let i = 0; i < img.raw.length; i += 4) {
+        if (img.raw[i] > 200 && img.raw[i + 1] > 200 && img.raw[i + 2] < 80) yellow += 1;
+        if (img.raw[i] > 200 && img.raw[i + 1] < 60 && img.raw[i + 2] < 60) red += 1;
+      }
+      record('title_edit (color だけ) で文字が黄色になり、縁取りの赤が残る', yellow > 100 && red > 50, `黄=${yellow} 赤=${red}`);
+    }
+    await expectError('title_add (x が不正な文字列は BAD_ARGUMENT)', 'title_add', { text: 'x', track_id: topV?.track_id, position: 60, x: 'middle' }, 'BAD_ARGUMENT');
+  }
+
+  // ---- 8. app_quit が止めてよいジョブ（サムネイル・波形）だけなら閉じる、の確認は最後の app_quit で行う ----
+
   await expectError('transcribe (動画でないファイルは FAILED)', 'transcribe', { path: textFile }, 'FAILED');
   await expectError('transcribe (引数なしは拒否)', 'transcribe', {}, 'BAD_ARGUMENT');
 
@@ -1012,6 +1234,31 @@ async function main() {
   await workFixes({ workDir, tokenValue: token });
   await workTts({ call, expectOk, expectError, record, workDir, ffmpeg, keep, ttsMode: '' });
   await expectOk('project_save (追加のツールのプロジェクトを保存)', 'project_save', { path: join(saveDir, 'smoke-w6.kdenlive') }, null);
+
+  // ---- 9. loading_progress（読み込み中だけ出る） ----
+  await expectOk('kdenlive_status (読み込み中でなければ loading_progress は出ない)', 'kdenlive_status', {}, (d) => (d.project && d.project.loading_progress === undefined ? null : JSON.stringify(d.project?.loading_progress)));
+  {
+    const loadProject = join(workDir, 'save', 'smoke.kdenlive');
+    if (existsSync(loadProject)) {
+      await call('project_save', { path: join(workDir, 'save', 'gap-pre-open.kdenlive') });
+      const opening = call('project_open', { path: loadProject, force: true }).catch((e) => ({ isError: true, text: String(e) }));
+      let seen = null;
+      for (let i = 0; i < 150 && !seen; i += 1) {
+        try {
+          const st = await call('kdenlive_status');
+          if (st.data.project?.loading_progress) seen = st.data.project.loading_progress;
+        } catch {
+          // 読み込み中の一瞬は応答が遅れることがある
+        }
+        await sleep(15);
+      }
+      await opening;
+      console.log(`  (参考) 読み込み中に見えた loading_progress: ${JSON.stringify(seen)}`);
+      if (seen) {
+        record('loading_progress は {percent, done, total, current} の形', ['percent', 'done', 'total', 'current'].every((k) => k in seen), JSON.stringify(seen));
+      }
+    }
+  }
 
   if (!keep) {
     await expectOk('app_quit (保存後は終了)', 'app_quit', {}, null);

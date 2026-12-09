@@ -32,6 +32,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 
 #include <KLocalizedString>
 
+#include "aicontrol/toolcore.h"
 #include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -1479,6 +1480,11 @@ QMap<QUuid, QString> ProjectItemModel::loadBinPlaylist(Mlt::Service *documentTra
                 Q_EMIT pCore->loadingMessageIncrease();
                 qApp->processEvents();
                 QScopedPointer<Mlt::Producer> prod(playlist.get_clip(i));
+                if (prod->is_valid()) {
+                    AiControl::setLoadingCurrentItem(QString::fromUtf8(prod->parent().get("kdenlive:clipname")).isEmpty()
+                                                         ? QString::fromUtf8(prod->parent().get("resource"))
+                                                         : QString::fromUtf8(prod->parent().get("kdenlive:clipname")));
+                }
                 if (prod->is_blank() || !prod->is_valid() || prod->parent().property_exists("kdenlive:remove")) {
                     qDebug() << "==== IGNORING BIN PRODUCER: " << prod->parent().get("kdenlive:id");
                     continue;
@@ -1578,6 +1584,11 @@ QMap<QUuid, QString> ProjectItemModel::loadBinPlaylist(Mlt::Service *documentTra
                 qApp->processEvents();
                 int bid = binIds.takeFirst();
                 std::shared_ptr<Mlt::Producer> prod = binProducers.take(bid);
+                if (prod && prod->is_valid()) {
+                    AiControl::setLoadingCurrentItem(QString::fromUtf8(prod->get("kdenlive:clipname")).isEmpty()
+                                                         ? QString::fromUtf8(prod->get("resource"))
+                                                         : QString::fromUtf8(prod->get("kdenlive:clipname")));
+                }
                 QString newId = QString::number(getFreeClipId());
                 QString parentId = qstrdup(prod->get("kdenlive:folderid"));
                 if (parentId.isEmpty()) {
