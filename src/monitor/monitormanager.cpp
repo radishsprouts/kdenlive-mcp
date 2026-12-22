@@ -291,6 +291,16 @@ void MonitorManager::slotSwitchMonitors(bool activateClip)
     }
 }
 
+void MonitorManager::pauseRendering()
+{
+    // The clip monitor can display a sequence, so it may render the same tractor
+    for (Monitor *monitor : {m_projectMonitor, m_clipMonitor}) {
+        if (monitor) {
+            monitor->pauseRendering();
+        }
+    }
+}
+
 void MonitorManager::stopActiveMonitor()
 {
     if (m_activeMonitor) {

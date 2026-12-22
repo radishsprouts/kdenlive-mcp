@@ -132,6 +132,7 @@ bool PreviewManager::buildPreviewTrack()
     qDebug() << "/// BUILDING PREVIEW TRACK\n----------------------\n----------------__";
     m_previewTrack = new Mlt::Playlist(pCore->getProjectProfile());
     m_previewTrack->set("kdenlive:playlistid", "timeline_preview");
+    pCore->pauseMonitorRendering();
     m_tractor->lock();
     reconnectTrack();
     m_tractor->unlock();
@@ -195,6 +196,7 @@ void PreviewManager::loadChunks(QVariantList previewChunks, QVariantList dirtyCh
 
 void PreviewManager::deletePreviewTrack()
 {
+    pCore->pauseMonitorRendering();
     m_tractor->lock();
     disconnectTrack();
     delete m_previewTrack;
@@ -218,6 +220,7 @@ void PreviewManager::reconnectTrack()
         m_previewTrackIndex = -1;
         return;
     }
+    pCore->pauseMonitorRendering();
     m_previewTrackIndex = m_tractor->count();
     int increment = 0;
     if (m_previewTrack) {
@@ -238,6 +241,7 @@ void PreviewManager::reconnectTrack()
 void PreviewManager::disconnectTrack()
 {
     if (m_previewTrackIndex > -1) {
+        pCore->pauseMonitorRendering();
         Mlt::Producer *prod = m_tractor->track(m_previewTrackIndex);
         if (strcmp(prod->get("kdenlive:playlistid"), "timeline_preview") == 0 || strcmp(prod->get("kdenlive:playlistid"), "timeline_overlay") == 0) {
             m_tractor->remove_track(m_previewTrackIndex);

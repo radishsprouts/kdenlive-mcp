@@ -367,6 +367,7 @@ struct LineOut
 
 struct Options
 {
+    bool readingOnly{false}; // 読み（かな）だけを返す。音声・ビン・タイムラインには触らない
     bool place{true}; // タイムラインへ並べる
     bool importBin{true};
     int position{0};
@@ -491,6 +492,8 @@ void finishJob(const std::shared_ptr<Job> &job, const ToolResult &result)
     job->result = result;
     const QList<Waiter> waiters = job->waiters;
     job->waiters.clear();
+    // 取り消し・やり直しの処理は素材（ProjectClip）を持つ。静的な一覧に残すと、Kdenlive の後片付けが済んだ後に素材が破棄されて落ちる
+    job->imported.reset();
     for (const Waiter &w : waiters) {
         if (!*w.answered) {
             *w.answered = true;
@@ -1040,6 +1043,73 @@ void importPhase(const std::shared_ptr<Job> &job)
 
 // ---- 開始 ----
 
+/** audio_query の accent_phrases を、読みの確認に要る分（かな・アクセントの位置・後の間・疑問）だけにする */
+QJsonArray phrasesToJson(const QJsonArray &phrases, QString &reading)
+{
+    QJsonArray out;
+    for (const QJsonValue &v : phrases) {
+        const QJsonObject phrase = v.toObject();
+        QString text;
+        const QJsonArray moras = phrase.value(QStringLiteral("moras")).toArray();
+        for (const QJsonValue &m : moras) {
+            text += m.toObject().value(QStringLiteral("text")).toString();
+        }
+        const bool pause = phrase.value(QStringLiteral("pause_mora")).isObject();
+        reading += text;
+        if (pause) {
+            reading += QStringLiteral("、");
+        }
+        out.append(QJsonObject{{QStringLiteral("text"), text},
+                               {QStringLiteral("accent"), phrase.value(QStringLiteral("accent"))},
+                               {QStringLiteral("pause_after"), pause},
+                               {QStringLiteral("question"), phrase.value(QStringLiteral("is_interrogative")).toBool()}});
+    }
+    return out;
+}
+
+/** index 行目から順に、読みだけをエンジンへ問い合わせる（音声は作らない） */
+void readNext(const std::shared_ptr<Job> &job, int index, const QJsonArray &readings)
+{
+    if (index >= job->in.size()) {
+        QJsonObject data;
+        data.insert(QStringLiteral("dry_run"), true);
+        data.insert(QStringLiteral("lines"), readings);
+        data.insert(QStringLiteral("engine"), job->engine.toJson());
+        finishJob(job, ToolResult::ok(data, QStringLiteral("%1 行の読みを調べました（音声は作っていません）").arg(readings.size())));
+        return;
+    }
+    job->phase = QStringLiteral("読みを調べています");
+    const QString query =
+        QStringLiteral("/audio_query?text=%1&speaker=%2").arg(Voicevox::encodeQuery(job->in.at(index).text)).arg(job->out.at(index).speakerId);
+    Voicevox::request("POST", query, QByteArray(), [job, index, readings](const Reply &r) {
+        if (!job->running()) {
+            return;
+        }
+        const LineIn &in = job->in.at(index);
+        const LineOut &out = job->out.at(index);
+        const QJsonObject q = QJsonDocument::fromJson(r.body).object();
+        if (!r.ok || q.isEmpty()) {
+            failJob(job, Code::Failed,
+                    QStringLiteral("%1 行目「%2」の読みの確認（audio_query）に失敗しました: %3").arg(index + 1).arg(lineTextForLog(in.text), r.error));
+            return;
+        }
+        QString reading;
+        const QJsonArray phrases = phrasesToJson(q.value(QStringLiteral("accent_phrases")).toArray(), reading);
+        QJsonArray next = readings;
+        next.append(QJsonObject{{QStringLiteral("index"), index},
+                                {QStringLiteral("text"), in.text},
+                                {QStringLiteral("speaker_id"), out.speakerId},
+                                {QStringLiteral("character"), out.character},
+                                {QStringLiteral("style"), out.style},
+                                {QStringLiteral("reading"), reading},
+                                {QStringLiteral("kana"), q.value(QStringLiteral("kana"))},
+                                {QStringLiteral("accent_phrases"), phrases}});
+        Voicevox::touchIdle();
+        ++job->done;
+        readNext(job, index + 1, next);
+    });
+}
+
 void startJob(const std::shared_ptr<Job> &job)
 {
     job->phase = QStringLiteral("VOICEVOX のエンジンを確かめています");
@@ -1092,6 +1162,10 @@ void startJob(const std::shared_ptr<Job> &job)
                         return;
                     }
                 }
+            }
+            if (job->opts.readingOnly) {
+                readNext(job, 0, QJsonArray());
+                return;
             }
             synthNext(job, 0);
         });
@@ -1344,11 +1418,15 @@ void ttsScript(const QJsonObject &args, ToolReply reply)
         return;
     }
 
-    QString dirError;
-    const QString dir = ttsDirectory(dirError);
-    if (dir.isEmpty()) {
-        reply(ToolResult::fail(Code::NotReady, dirError));
-        return;
+    opts.readingOnly = argBool(args, QStringLiteral("dry_run"), false);
+    QString dir;
+    if (!opts.readingOnly) {
+        QString dirError;
+        dir = ttsDirectory(dirError);
+        if (dir.isEmpty()) {
+            reply(ToolResult::fail(Code::NotReady, dirError));
+            return;
+        }
     }
     QList<LineIn> lines;
     for (int i = 0; i < rawLines.size(); ++i) {
@@ -1387,6 +1465,39 @@ void ttsScript(const QJsonObject &args, ToolReply reply)
     job->total = int(lines.size());
     job->opts = opts;
     job->dir = dir;
+    waitJob(job, waitSeconds(args), reply);
+    startJob(job);
+}
+
+// ---- tts_reading ----
+
+void ttsReading(const QJsonObject &args, ToolReply reply)
+{
+    const QJsonArray rawLines = args.value(QStringLiteral("lines")).toArray();
+    if (rawLines.isEmpty() || rawLines.size() > MaxLines) {
+        reply(ToolResult::fail(Code::BadArgument, QStringLiteral("lines（{text, speaker} の配列。1〜%1 行）を指定してください").arg(MaxLines)));
+        return;
+    }
+    QList<LineIn> lines;
+    for (int i = 0; i < rawLines.size(); ++i) {
+        const QJsonObject o = rawLines.at(i).toObject();
+        LineIn in;
+        in.text = o.value(QStringLiteral("text")).toString().trimmed();
+        if (in.text.isEmpty()) {
+            reply(ToolResult::fail(Code::BadArgument, QStringLiteral("%1 行目: text（読みを調べる文）を指定してください").arg(i + 1)));
+            return;
+        }
+        in.speaker = o.contains(QStringLiteral("speaker")) ? o.value(QStringLiteral("speaker")) : args.value(QStringLiteral("speaker"));
+        lines.append(in);
+    }
+    if (rejectIfBusy(reply)) {
+        return;
+    }
+    auto job = newJob(QStringLiteral("tts_reading"));
+    job->in = lines;
+    job->out.resize(lines.size());
+    job->total = int(lines.size());
+    job->opts.readingOnly = true;
     waitJob(job, waitSeconds(args), reply);
     startJob(job);
 }
@@ -1539,6 +1650,29 @@ void registerTtsTools(ToolRegistry &registry)
     }
     {
         ToolDef d;
+        d.name = QStringLiteral("tts_reading");
+        d.description = QStringLiteral(
+            "VOICEVOX が文をどう読むか（かな）を、音声を作らずに返す。読み上げの前に誤読（例: 辛い・一日・英字）を見つけて、text をかなに直すために使う。"
+            "行ごとに reading（読みのカタカナ。間は「、」）・kana（アクセント記号付きの AquesTalk "
+            "風記法）・accent_phrases（text・accent・pause_after・question）を返す。"
+            "プロジェクトには触らない。台本の引数のまま調べる時は tts_script の dry_run: true");
+        d.inputSchema =
+            object({{QStringLiteral("lines"), array(object({{QStringLiteral("text"), str(QStringLiteral("読みを調べる文"))},
+                                                            {QStringLiteral("speaker"), any(QStringLiteral("話者（id か名前）。省略は上位の speaker"))}},
+                                                           {QStringLiteral("text")}),
+                                                    QStringLiteral("調べる行（500 行まで）"))},
+                    {QStringLiteral("speaker"), any(QStringLiteral("行に speaker が無い時の話者"))},
+                    {QStringLiteral("wait_seconds"),
+                     integer(QStringLiteral("終わるまで待つ秒数 0〜540。省略は 540。終わらなければ job_id を返すので tts_wait で待つ"))}},
+                   {QStringLiteral("lines")});
+        d.readOnly = true;
+        d.sideEffects = true;
+        d.needsProject = false;
+        d.async = ttsReading;
+        registry.add(std::move(d));
+    }
+    {
+        ToolDef d;
         d.name = QStringLiteral("tts_synthesize");
         d.description = QStringLiteral("1 つの文を VOICEVOX で読み上げて wav にする（プロジェクトのフォルダの ai-tts/ "
                                        "に、文・話者・パラメーターのハッシュの名前で置く。同じ条件は作り直さない）。"
@@ -1598,6 +1732,8 @@ void registerTtsTools(ToolRegistry &registry)
                     {QStringLiteral("lines"),
                      array(object(lineProps, {QStringLiteral("text")}), QStringLiteral("台本の行。順に読み上げて並べる（500 行まで）"))},
                     {QStringLiteral("speaker"), any(QStringLiteral("行に speaker が無い時の話者"))},
+                    {QStringLiteral("dry_run"),
+                     boolean(QStringLiteral("true なら引数を検査して、行ごとの読み（tts_reading と同じ形）だけを返す。音声・ビン・トラックは作らない"))},
                     {QStringLiteral("position"), num(QStringLiteral("並べ始める位置（秒。position_frame も可）。省略は 0"))},
                     {QStringLiteral("track_id"), integer(QStringLiteral("置く音声トラック。省略は「読み上げ」トラックを作る"))},
                     {QStringLiteral("speaker_tracks"), any(QStringLiteral("キャラクター名 → 音声トラックの track_id（話者ごとにトラックを分ける時）"))},

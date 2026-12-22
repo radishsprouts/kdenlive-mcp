@@ -18,7 +18,8 @@ namespace AiControl {
 namespace {
 constexpr int MaxHeaderBytes = 64 * 1024;
 constexpr qint64 MaxBodyBytes = 32 * 1024 * 1024;
-constexpr int MaxConnections = 8;
+// 中継サーバーはセッションごとに1つあり、それぞれが接続を持つ。小さいと、別のセッションの接続だけで埋まる
+constexpr int MaxConnections = 64;
 /** 要求を待っている接続が、何も送らずにいられる最長（ミリ秒）。これを過ぎたら切って、接続の枠を空ける */
 constexpr int IdleTimeoutMs = 30 * 1000;
 
@@ -49,6 +50,8 @@ QByteArray statusText(int status)
         return "Request Header Fields Too Large";
     case 501:
         return "Not Implemented";
+    case 503:
+        return "Service Unavailable";
     default:
         return status >= 500 ? "Internal Server Error" : "Error";
     }
@@ -114,8 +117,10 @@ void McpHttpServer::onNewConnection()
     while (m_server.hasPendingConnections()) {
         QTcpSocket *socket = m_server.nextPendingConnection();
         if (m_buffers.size() >= MaxConnections) {
-            socket->abort();
-            socket->deleteLater();
+            // 黙って切ると、呼び出し側にはアプリが落ちたのと区別が付かない
+            qWarning() << "AI control: too many connections, refused one. Limit:" << MaxConnections;
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            rejectAndClose(socket, 503, QStringLiteral("接続が多すぎます（上限 %1 本）。少し待ってから呼び直してください").arg(MaxConnections));
             continue;
         }
         socket->setParent(this);

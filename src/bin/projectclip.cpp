@@ -207,7 +207,11 @@ std::shared_ptr<ProjectClip> ProjectClip::construct(const QString &id, const QDo
 
 ProjectClip::~ProjectClip()
 {
-    if (pCore->closing || pCore->currentDoc()->closing) {
+    if (!pCore) {
+        // Released by a static container after the application was cleaned up
+        return;
+    }
+    if (pCore->closing || !pCore->currentDoc() || pCore->currentDoc()->closing) {
         for (auto &p : m_audioProducers) {
             m_effectStack->removeService(p.second);
         }
@@ -2957,6 +2961,7 @@ void ProjectClip::addAudioStreamEffect(int streamIndex, const QString effectName
             for (int i = 0; i < max; i++) {
                 QScopedPointer<Mlt::Filter> f(p.second->filter(i));
                 if (f->get("mlt_service") == addedEffectName) {
+                    pCore->pauseMonitorRendering();
                     p.second->detach(*f.get());
                     break;
                 }
@@ -2971,6 +2976,7 @@ void ProjectClip::addAudioStreamEffect(int streamIndex, const QString effectName
                     i.next();
                     filt.set(i.key().toUtf8().constData(), i.value().toUtf8().constData());
                 }
+                pCore->pauseMonitorRendering();
                 p.second->attach(filt);
             }
         }
@@ -3017,6 +3023,7 @@ void ProjectClip::removeAudioStreamEffect(int streamIndex, QString effectName)
                     continue;
                 }
                 if (fl->get("mlt_service") == effectName) {
+                    pCore->pauseMonitorRendering();
                     p.second->detach(*fl.get());
                     break;
                 }

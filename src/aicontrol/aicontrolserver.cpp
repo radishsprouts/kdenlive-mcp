@@ -4,6 +4,7 @@
 
 #include "aicontrolserver.h"
 
+#include "calllog.h"
 #include "mcpdispatcher.h"
 #include "mcphttpserver.h"
 #include "relaytoken.h"
@@ -75,6 +76,7 @@ AiControlServer::AiControlServer(QObject *parent)
     }
     m_tokenWritten = true;
     m_listening = true;
+    CallLog::open(m_tokenDir, AppName, port);
     info.listening = true;
     info.tokenFile = QDir(m_tokenDir).absoluteFilePath(RelayToken::fileName(AppName, port));
     qInfo().noquote()
@@ -91,6 +93,7 @@ AiControlServer::~AiControlServer()
 
 void AiControlServer::cleanup()
 {
+    CallLog::close();
     if (m_tokenWritten) {
         RelayToken::remove(m_tokenDir, AppName, m_port);
         m_tokenWritten = false;

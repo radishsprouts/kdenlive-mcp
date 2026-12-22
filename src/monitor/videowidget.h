@@ -111,6 +111,8 @@ public:
     void setConsumerProperty(const QString &name, const QString &value);
     /** @brief Clear consumer cache */
     void purgeCache();
+    /** @brief Stop the consumer (waits for the frame being rendered) and restart it from the event loop, keeping the play state */
+    void pauseRendering();
     /** @brief Show / hide monitor ruler */
     void switchRuler(bool show);
     /** @brief Returns true if consumer is initialized */
@@ -188,6 +190,8 @@ protected:
     // TODO: MTL has lock/unlock of individual nodes. Use those.
     // keeping this for refactoring ease.
     QMutex m_mltMutex;
+    /** @brief True while the consumer is stopped by pauseRendering and must be restarted */
+    bool m_resumeRendering{false};
     std::shared_ptr<Mlt::Consumer> m_consumer;
     std::shared_ptr<Mlt::Producer> m_producer;
     int m_id;

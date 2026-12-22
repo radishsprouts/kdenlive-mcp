@@ -16,6 +16,7 @@
 #include "bin/model/markersortmodel.h"
 #include "core.h"
 #include "kdenlivesettings.h"
+#include "monitor/mltrenderthread.h"
 #include "monitor/monitor.h"
 #include "monitor/view/qmliconprovider.hpp"
 #include "monitorproxy.h"
@@ -821,6 +822,8 @@ int VideoWidget::reconfigure()
         if (m_glslManager) {
             m_threadCreateEvent.reset(m_consumer->listen("consumer-thread-create", this, mlt_listener(onThreadCreate)));
             m_threadJoinEvent.reset(m_consumer->listen("consumer-thread-join", this, mlt_listener(onThreadJoin)));
+        } else {
+            useQtRenderThread(*m_consumer);
         }
     }
     if (m_consumer->is_valid()) {
@@ -1345,8 +1348,41 @@ void VideoWidget::startConsumer()
     m_consumer->set("refresh", 1);
 }
 
+void VideoWidget::pauseRendering()
+{
+    if (!m_consumer || m_consumer->is_stopped() || QThread::currentThread() != thread()) {
+        return;
+    }
+    QMutexLocker locker(&m_mltMutex);
+    const int position = m_consumer->position();
+    m_consumer->purge();
+    // Joins the render threads
+    m_consumer->stop();
+    if (m_producer && !isPaused()) {
+        // The producer was ahead of the displayed frame because of the buffered frames
+        m_producer->seek(position + (m_producer->get_speed() > 0. ? 1 : 0));
+    }
+    if (m_resumeRendering) {
+        return;
+    }
+    m_resumeRendering = true;
+    QTimer::singleShot(0, this, [this]() {
+        if (!m_resumeRendering) {
+            // The monitor was stopped in between
+            return;
+        }
+        m_resumeRendering = false;
+        QMutexLocker resumeLocker(&m_mltMutex);
+        if (m_consumer && m_consumer->is_stopped()) {
+            restartConsumer();
+            m_consumer->set("refresh", 1);
+        }
+    });
+}
+
 void VideoWidget::stop()
 {
+    m_resumeRendering = false;
     m_refreshTimer.stop();
     // why this lock?
     QMutexLocker locker(&m_mltMutex);

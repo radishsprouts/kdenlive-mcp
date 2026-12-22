@@ -4,6 +4,8 @@
 
 #include "mcpdispatcher.h"
 
+#include "calllog.h"
+
 #include <QApplication>
 #include <QCoreApplication>
 #include <QJsonDocument>
@@ -199,6 +201,7 @@ void McpDispatcher::submit(const ToolDef *def, const QJsonObject &args, ToolRepl
 
 void McpDispatcher::execute(const ToolDef *def, const QJsonObject &args, ToolReply reply)
 {
+    reply = CallLog::track(def->name, args, std::move(reply));
     if (def->needsProject) {
         if (auto problem = checkProject()) {
             reply(*problem);

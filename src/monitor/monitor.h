@@ -421,6 +421,8 @@ public Q_SLOTS:
     void forceMonitorRefresh();
     /** @brief Clear read ahead cache, to ensure up to date audio */
     void purgeCache();
+    /** @brief Stop the render threads until the event loop is reached again */
+    void pauseRendering();
     /** @brief Stop displaying a  mask as overlay to the clip */
     void abortPreviewMask(bool rebuildProducer = true);
 

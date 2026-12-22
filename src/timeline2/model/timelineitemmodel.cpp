@@ -631,6 +631,7 @@ void TimelineItemModel::importTrackEffects(int tid, std::weak_ptr<Mlt::Service> 
         for (int i = 0; i < ptr->filter_count(); i++) {
             std::unique_ptr<Mlt::Filter> filter(ptr->filter(i));
             if (filter->get_int("internal_added") > 0) {
+                pCore->pauseMonitorRendering();
                 destination->attach(*filter.get());
             }
         }
@@ -778,6 +779,7 @@ void TimelineItemModel::removeTrackCompositing()
 {
     QScopedPointer<Mlt::Field> field(m_tractor->field());
     QScopedPointer<Mlt::Service> service(m_tractor->field());
+    pCore->pauseMonitorRendering();
     field->block();
     mlt_service nextservice = mlt_service_get_producer(field->get_service());
     mlt_service_type mlt_type = mlt_service_identify(nextservice);
@@ -810,6 +812,7 @@ void TimelineItemModel::buildTrackCompositing(bool rebuild)
     }
     QScopedPointer<Mlt::Field> field(m_tractor->field());
     QScopedPointer<Mlt::Service> service(m_tractor->field());
+    pCore->pauseMonitorRendering();
     field->block();
     QString composite;
     if (pCore->currentDoc()->getSequenceProperty(m_uuid, QStringLiteral("compositing"), QStringLiteral("1")).toInt() > 0) {

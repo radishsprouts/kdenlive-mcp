@@ -80,6 +80,7 @@ void EffectStackModel::loadService(std::weak_ptr<Mlt::Service> service)
             // Filters mismatch
             ms->unlock();
             // Remove all filters from service
+            pCore->pauseMonitorRendering();
             int ix = ptr->filter_count() - 1;
             while (ix >= 0) {
                 std::unique_ptr<Mlt::Filter> filt(ptr->filter(ix));
@@ -1513,6 +1514,7 @@ void EffectStackModel::importEffects(const std::weak_ptr<Mlt::Service> &service,
                     }
                     pCore->window()->slotInitSubtitle(subProperties, uuid);
                 } else if (auto ms = m_masterService.lock()) {
+                    pCore->pauseMonitorRendering();
                     ms->attach(*filter.get());
                 }
                 continue;

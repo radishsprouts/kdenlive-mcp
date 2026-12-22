@@ -1796,11 +1796,13 @@ const std::pair<QString, QString> ProjectItemModel::sceneList(const QString &roo
         filter = std::make_unique<Mlt::Filter>(pCore->getProjectProfile(), QStringLiteral("dynamictext:%1").arg(filterData).toUtf8().constData());
         filter->set("fgcolour", "#ffffff");
         filter->set("bgcolour", "#bb333333");
+        pCore->pauseMonitorRendering();
         s.attach(*filter.get());
     }
     xmlConsumer.connect(s);
     xmlConsumer.run();
     if (filter) {
+        pCore->pauseMonitorRendering();
         s.detach(*filter.get());
     }
     if (aspectRatio.isEmpty()) {

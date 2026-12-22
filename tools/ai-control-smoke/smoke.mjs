@@ -11,8 +11,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { quitAndCheck, readCallLog } from './smoke_exit.mjs';
+import { workPlayback } from './smoke_playback.mjs';
 import { checkEngineStopped, workTts } from './smoke_tts.mjs';
 
 const argv = process.argv.slice(2);
@@ -240,6 +243,14 @@ async function main() {
     const g = await fetch(endpoint, { method: 'GET', headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream', 'Mcp-Session-Id': sessionId } });
     record('GET /mcp は 405（中継サーバーは続行する）', g.status === 405, `status=${g.status}`);
     await g.text();
+    // 他のセッションの中継サーバーがつないだままでも、呼び出しが断られないこと
+    const held = await Promise.all(Array.from({ length: 20 }, () => new Promise((resolve, reject) => {
+      const socket = connect(port, '127.0.0.1', () => resolve(socket));
+      socket.on('error', reject);
+    })));
+    const busy = await post({ jsonrpc: '2.0', id: nextId++, method: 'ping' }, { token, session: sessionId }).catch((e) => ({ status: e.cause?.code ?? String(e) }));
+    record('他に 20 本つながっていても応答する', busy.status === 200, `status=${busy.status}`);
+    for (const socket of held) socket.destroy();
   }
   // tools/list
   const expectedTools = [
@@ -265,7 +276,7 @@ async function main() {
     'effect_save_custom', 'effect_track_motion', 'title_edit', 'subtitle_export', 'subtitle_layer', 'subtitle_move', 'subtitle_split',
     'marker_list', 'marker_add', 'marker_edit', 'marker_remove', 'marker_import', 'marker_export', 'monitor_zone', 'frame_export', 'render_preset_save',
     // 読み上げと立ち絵
-    'tts_speakers', 'tts_synthesize', 'tts_script', 'tts_wait', 'portrait_register',
+    'tts_speakers', 'tts_synthesize', 'tts_script', 'tts_wait', 'tts_reading', 'portrait_register',
     // 境界と拒否
     'monitor_overlay', 'theme_set',
   ];
@@ -728,10 +739,14 @@ async function main() {
   record('app_quit の断りに、残っているジョブの一覧（種類・ラベル・待つ／止める方法）がある',
     (quitRefused.data.jobs ?? []).some((j) => j.kind === 'render' && j.label && j.wait_with && j.recreatable === false),
     JSON.stringify(quitRefused.data.jobs ?? null).slice(0, 300));
+  // 始めた直後（書き出しのプロセスがまだつながっていない間）に中止しても、melt が残らないこと
+  const abortStart = Date.now();
   await expectOk('render_abort', 'render_abort', { job_id: longJob.data.job_id }, null);
   await expectError('render_wait (中止した書き出し)', 'render_wait', { job_id: longJob.data.job_id }, 'FAILED');
   const aborted = await call('render_wait', { job_id: longJob.data.job_id });
   record('中止した書き出しの state は aborted', aborted.data.state === 'aborted', `state=${aborted.data.state}`);
+  while (countProcesses('melt.exe') > 0 && Date.now() - abortStart < 15000) await new Promise((r) => setTimeout(r, 300));
+  record('中止した後に melt.exe が残らない', countProcesses('melt.exe') === 0, `残り=${countProcesses('melt.exe')}`);
   await expectError('render_wait (無い job_id は NOT_FOUND)', 'render_wait', { job_id: 'render-9999' }, 'NOT_FOUND');
   await expectError('render_abort (無い job_id は NOT_FOUND)', 'render_abort', { job_id: 'render-9999' }, 'NOT_FOUND');
 
@@ -1130,6 +1145,11 @@ async function main() {
       progressSeen = Math.max(progressSeen, Number(w.data.progress ?? 0));
     }
     record('長い解析の間も GUI が応答する（kdenlive_status の最大応答 < 1.5 秒）', worst < 1500, `最大 ${worst} ミリ秒`);
+    // 進み具合は 0.1% 刻み（この素材では 17 秒分）。ディスクの読み始めが遅い時は 12 秒で届かないので、増えるまで待つ（最長 60 秒）
+    for (let i = 0; i < 48 && progressSeen <= 0; i += 1) {
+      await sleep(1000);
+      progressSeen = Number((await call('analysis_wait', { job_id: bigJob.data.job_id, timeout: 0 })).data.progress ?? 0);
+    }
     record('進み具合（progress）が増える', progressSeen > 0, `progress=${progressSeen}`);
     const prios = ffmpegPriorities();
     record('解析の ffmpeg は通常より低い優先度で動く', prios.length > 0 && prios.every((p) => p === 'BelowNormal'), JSON.stringify(prios));
@@ -1233,6 +1253,12 @@ async function main() {
   await work6b({ workDir, histCount });
   await workFixes({ workDir, tokenValue: token });
   await workTts({ call, expectOk, expectError, record, workDir, ffmpeg, keep, ttsMode: '' });
+  await workPlayback({ call, expectOk, record, media });
+  {
+    const log = readCallLog(port);
+    record('呼び出しの記録に、始まりと終わりが組で残る', log.filter((e) => e.event === 'call').length > 0
+      && log.filter((e) => e.event === 'call').length === log.filter((e) => e.event === 'done').length, `${log.length} 行`);
+  }
   await expectOk('project_save (追加のツールのプロジェクトを保存)', 'project_save', { path: join(saveDir, 'smoke-w6.kdenlive') }, null);
 
   // ---- 9. loading_progress（読み込み中だけ出る） ----
@@ -1261,8 +1287,7 @@ async function main() {
   }
 
   if (!keep) {
-    await expectOk('app_quit (保存後は終了)', 'app_quit', {}, null);
-    await new Promise((r) => setTimeout(r, 1500));
+    await quitAndCheck({ expectOk, record, port });
     let alive = true;
     try {
       await fetch(endpoint, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: '{}' });

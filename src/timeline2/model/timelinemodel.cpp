@@ -188,6 +188,9 @@ TimelineModel::~TimelineModel()
         qDebug() << "::::::==\n\nCLOSING TIMELINE MODEL\n\n::::::::";
         QScopedPointer<Mlt::Service> service(m_tractor->field());
         QScopedPointer<Mlt::Field> field(m_tractor->field());
+        if (pCore) {
+            pCore->pauseMonitorRendering();
+        }
         field->block();
         // Make sure all previous track compositing is removed
         while (service != nullptr && service->is_valid()) {
@@ -1997,7 +2000,10 @@ int TimelineModel::promptAudioTrackCreation(int missingTracks, int streamCount, 
         }
     }
 
-    int tracksToCreate = AutoTrackCreationDialog::getTracksToCreate(qApp->activeWindow(), missingTracks, tracksToInsertBeforeMirror, streamCount);
+    // Same as the dialog's default choice (create all required tracks) when nobody can answer
+    int tracksToCreate = pCore->isUnattended()
+                             ? missingTracks + tracksToInsertBeforeMirror
+                             : AutoTrackCreationDialog::getTracksToCreate(qApp->activeWindow(), missingTracks, tracksToInsertBeforeMirror, streamCount);
     if (tracksToCreate < 0) {
         return -1;
     }
@@ -5432,6 +5438,7 @@ bool TimelineModel::requestTrackMove(const std::shared_ptr<TimelineItemModel> &t
         auto lowTrack = getTrackById(lowTrackId);
         auto highTrack = getTrackById(highTrackId);
 
+        pCore->pauseMonitorRendering();
         m_tractor->block();
         int error = 0;
         // IMPORTANT: MLT internally sets the a and b tracks of the compositions. This logic is based on that.
@@ -5610,6 +5617,7 @@ void TimelineModel::registerTrack(std::shared_ptr<TrackModel> track, int pos, bo
 
     // effective insertion (MLT operation), add 1 to account for black background track
     if (doInsert) {
+        pCore->pauseMonitorRendering();
         if (!singleOperation) {
             m_tractor->block();
         }
@@ -5662,6 +5670,7 @@ Fun TimelineModel::deregisterTrack_lambda(int id)
             beginRemoveRows(QModelIndex(), index, index);
         }
         // melt operation, add 1 to account for black background track
+        pCore->pauseMonitorRendering();
         m_tractor->remove_track(static_cast<int>(index + 1));
         // actual deletion of object
         m_allTracks.erase(it);
@@ -6602,6 +6611,7 @@ bool TimelineModel::replantCompositions(int currentCompo, bool updateView)
         return m_allCompositions[a.second]->getATrack() > m_allCompositions[b.second]->getATrack();
     });
     // replant
+    pCore->pauseMonitorRendering();
     QScopedPointer<Mlt::Field> field(m_tractor->field());
     field->lock();
 
@@ -6667,6 +6677,7 @@ bool TimelineModel::unplantComposition(int compoId)
     mlt_service consumer = mlt_service_consumer(transition.get_service());
     Q_ASSERT(consumer != nullptr);
     QScopedPointer<Mlt::Field> field(m_tractor->field());
+    pCore->pauseMonitorRendering();
     field->block();
     field->disconnect_service(transition);
     int ret = transition.disconnect_all_producers();
@@ -6913,11 +6924,13 @@ const QString TimelineModel::sceneList(const QString &root, const QString &fullP
         filter = std::make_unique<Mlt::Filter>(pCore->getProjectProfile().get_profile(), QStringLiteral("dynamictext:%1").arg(filterData).toUtf8().constData());
         filter->set("fgcolour", "#ffffff");
         filter->set("bgcolour", "#bb333333");
+        pCore->pauseMonitorRendering();
         s.attach(*filter.get());
     }
     xmlConsumer.connect(s);
     xmlConsumer.run();
     if (filter) {
+        pCore->pauseMonitorRendering();
         s.detach(*filter.get());
     }
     playlist = fullPath.isEmpty() ? QString::fromUtf8(xmlConsumer.get("kdenlive_playlist")) : fullPath;
@@ -7333,6 +7346,7 @@ void TimelineModel::updateFieldOrderFilter(std::unique_ptr<ProfileModel> &ptr)
             if ((ptr->progressive() || foundCount > 1) && fl->get_int("internal_added") == 237) {
                 // If the profile is progressive, field order is redundant: remove
                 // Also we only need one field order filter
+                pCore->pauseMonitorRendering();
                 m_tractor->detach(*fl.get());
                 pCore->currentDoc()->setModified(true);
             } else {
@@ -7352,6 +7366,7 @@ void TimelineModel::updateFieldOrderFilter(std::unique_ptr<ProfileModel> &ptr)
         if (foFilter->is_valid()) {
             foFilter->set("internal_added", 237);
             foFilter->set("av.order", ptr->bottom_field_first() ? "bff" : "tff");
+            pCore->pauseMonitorRendering();
             m_tractor->attach(*foFilter.get());
             pCore->currentDoc()->setModified(true);
         }

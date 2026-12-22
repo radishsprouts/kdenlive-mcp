@@ -3231,6 +3231,11 @@ void Monitor::setConsumerProperty(const QString &name, const QString &value)
     m_glMonitor->setConsumerProperty(name, value);
 }
 
+void Monitor::pauseRendering()
+{
+    m_glMonitor->pauseRendering();
+}
+
 void Monitor::purgeCache()
 {
     m_glMonitor->purgeCache();

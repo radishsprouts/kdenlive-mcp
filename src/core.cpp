@@ -1108,6 +1108,12 @@ void Core::refreshProjectMonitorOnce(bool slowUpdate)
     m_monitorManager->refreshProjectMonitor(false, slowUpdate);
 }
 
+void Core::pauseMonitorRendering()
+{
+    if (!m_guiConstructed || closing || !m_monitorManager) return;
+    m_monitorManager->pauseRendering();
+}
+
 void Core::refreshProjectRange(QPair<int, int> range)
 {
     if (!m_guiConstructed || currentDoc()->isBusy()) return;

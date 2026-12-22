@@ -187,6 +187,15 @@ public:
     const QSize getCurrentFrameDisplaySize() const;
     /** @brief Request project monitor refresh, and restore previously active monitor */
     void refreshProjectMonitorOnce(bool slowUpdate = false);
+    /** @brief Stop the monitors' render threads before changing the structure of a timeline tractor (tracks, transitions).
+     *  Mlt's block() only silences events and lock() does not cover a frame that is still being rendered, so removing or replacing a track /
+     *  transition while a consumer renders it is a use after free. Call this before taking any Mlt lock.
+     *  Rendering (and playback) resumes by itself when the event loop is reached again. */
+    void pauseMonitorRendering();
+    /** @brief True while an AI control tool runs: nobody is there to answer, so the code reached from it must not open a modal dialog
+     *  (the call would never return). Take the default answer, or fail. */
+    bool isUnattended() const { return m_unattended; }
+    void setUnattended(bool unattended) { m_unattended = unattended; }
     /** @brief Request project monitor refresh if current position is inside range*/
     void refreshProjectRange(QPair<int, int> range);
     /** @brief Request project monitor refresh if referenced item is under cursor */
@@ -415,6 +424,7 @@ private:
     /** @brief Mlt profile used to build the project's clips */
     Mlt::Profile m_projectProfile;
     bool m_guiConstructed{false};
+    bool m_unattended{false};
     bool m_abortInitAndRestart{false};
     Splash *m_splash{nullptr};
     QEventLoop m_loop;

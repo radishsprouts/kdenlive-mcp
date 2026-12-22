@@ -2,6 +2,7 @@
     SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 */
 
+#include "calllog.h"
 #include "toolcore.h"
 
 #include "core.h"
@@ -221,6 +222,22 @@ public:
     DiscardCommand() = default;
     void redo() override { setObsolete(true); }
 };
+
+/** ツールの処理が動いている間、本体が人に確かめるダイアログを開かないようにする（開くと呼び出しが返らない） */
+class UnattendedScope
+{
+public:
+    UnattendedScope()
+        : m_previous(pCore->isUnattended())
+    {
+        pCore->setUnattended(true);
+    }
+    ~UnattendedScope() { pCore->setUnattended(m_previous); }
+    Q_DISABLE_COPY_MOVE(UnattendedScope)
+
+private:
+    const bool m_previous;
+};
 } // namespace
 
 UndoMacro::UndoMacro(const QString &title)
@@ -268,6 +285,7 @@ ToolResult runSyncTool(const ToolDef &def, const QJsonObject &args)
     if (!def.sync) {
         return ToolResult::fail(Code::Failed, QStringLiteral("このツールは同期では実行できません: %1").arg(def.name));
     }
+    const UnattendedScope unattended;
     // Kdenlive は例外を無効にしてビルドされる（-fno-exceptions）ので、例外の捕捉はしない
     if (!def.edits) {
         return def.sync(args);
@@ -299,6 +317,8 @@ ToolResult runInnerTool(const QString &name, const QJsonObject &args)
             return *problem;
         }
     }
+    CallLog::inner(name, args);
+    const UnattendedScope unattended;
     return def->sync(args);
 }
 

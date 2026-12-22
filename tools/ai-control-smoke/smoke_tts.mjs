@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:f
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { quitAndCheck } from './smoke_exit.mjs';
 
 const WAV_RATE = 24000;
 
@@ -93,6 +94,24 @@ export async function workTts(ctx) {
   const sp2 = await expectOk('tts_speakers (query で絞る)', 'tts_speakers', { query: 'めたん', with_tone: false }, (d) =>
     d.characters?.length >= 1 && d.characters.every((c) => c.name.includes('めたん')) ? null : JSON.stringify(d).slice(0, 200));
   void sp2;
+
+  // ---- 読みだけを返す（tts_reading と dry_run）。何も作らない ----
+  const beforeRead = await snapshot();
+  const readingOf = (d) => {
+    const l = d.lines?.[0];
+    if (!l?.reading || !l.kana) return `読みが無い: ${JSON.stringify(d).slice(0, 300)}`;
+    if (!l.accent_phrases?.length || !l.accent_phrases.every((p) => p.text && Number.isInteger(p.accent))) return `アクセント句が無い: ${JSON.stringify(l).slice(0, 300)}`;
+    return null;
+  };
+  await expectOk('tts_reading (読みとアクセント句)', 'tts_reading', { lines: [{ text: '今日はいい天気なのだ。', speaker: 'ずんだもん' }] }, (d) =>
+    readingOf(d) ?? (/キョ[ウオー]/.test(d.lines[0].reading) ? null : d.lines[0].reading));
+  await expectOk('tts_script (dry_run は読みだけ)', 'tts_script', {
+    dry_run: true, subtitles: true, lines: [{ text: '一行目なのだ。', speaker: 'ずんだもん' }, { text: '二行目です。', speaker: '四国めたん' }],
+  }, (d) => readingOf(d) ?? (d.dry_run === true && d.lines.length === 2 ? null : JSON.stringify(d).slice(0, 300)));
+  await expectError('tts_reading (無い話者は BAD_ARGUMENT)', 'tts_reading', { lines: [{ text: 'こんにちは', speaker: '存在しない話者' }] }, 'BAD_ARGUMENT');
+  const afterRead = await snapshot();
+  record('tts_reading と dry_run は、履歴・クリップ・トラック・字幕を変えない', JSON.stringify(beforeRead) === JSON.stringify(afterRead),
+    `${JSON.stringify(beforeRead)} → ${JSON.stringify(afterRead)}`);
 
   // ---- tts_synthesize ----
   const text1 = 'こんにちは、今日はいい天気なのだ。';
@@ -317,12 +336,12 @@ async function standalone() {
   console.log(`作業フォルダ: ${workDir}`);
   const ctx = { call, expectOk, expectError, record, workDir, ffmpeg, keep, ttsMode };
   const names = ((await post({ jsonrpc: '2.0', id: nextId++, method: 'tools/list', params: {} })).json?.result?.tools ?? []).map((t) => t.name);
-  const missing = ['tts_speakers', 'tts_synthesize', 'tts_script', 'tts_wait', 'portrait_register'].filter((n) => !names.includes(n));
+  const missing = ['tts_speakers', 'tts_synthesize', 'tts_script', 'tts_wait', 'tts_reading', 'portrait_register'].filter((n) => !names.includes(n));
   record('tools/list に全ツールがある', missing.length === 0, missing.length ? `無い: ${missing.join(', ')}` : `${names.length} 件`);
   await workTts(ctx);
   if (!keep) {
     await expectOk('project_save (保存してから終了)', 'project_save', {}, null).catch(() => {});
-    await expectOk('app_quit', 'app_quit', {}, null);
+    await quitAndCheck({ expectOk, record, port });
     if (!ttsMode) await checkEngineStopped(ctx);
     try {
       rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 1000 });

@@ -10,6 +10,7 @@
 #include <QLocalSocket>
 #include <QPointer>
 #include <QProcess>
+#include <QSet>
 
 class RenderServer : public QObject
 {
@@ -38,6 +39,8 @@ private:
     void readMessages(QLocalSocket *socket);
     QLocalServer m_server;
     QHash<QString, QLocalSocket*> m_jobSocket;
+    /** @brief Jobs to abort as soon as they connect */
+    QSet<QString> m_pendingAborts;
     /** @brief Data received from each job that is not a complete message yet */
     QHash<QLocalSocket *, QByteArray> m_buffers;
 };

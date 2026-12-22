@@ -273,13 +273,26 @@ ToolResult timelineInsert(const QJsonObject &args)
         return fail;
     }
     int clipId = -1;
+    const auto tracksBefore = tl->getAllTracksIds();
     if (auto problem = insertOne(tl, req, clipId)) {
         return *problem;
     }
     QJsonObject data;
     data.insert(QStringLiteral("clip_id"), clipId);
     data.insert(QStringLiteral("clips"), groupJson(tl, clipId));
-    return ToolResult::ok(data, QStringLiteral("クリップを挿入しました（clip_id=%1）").arg(clipId));
+    QString message = QStringLiteral("クリップを挿入しました（clip_id=%1）").arg(clipId);
+    QJsonArray created;
+    const auto tracksAfter = tl->getAllTracksIds();
+    for (int id : tracksAfter) {
+        if (tracksBefore.count(id) == 0) {
+            created.append(id);
+        }
+    }
+    if (!created.isEmpty()) {
+        data.insert(QStringLiteral("created_audio_tracks"), created);
+        message += QStringLiteral("。音声の行き先が足りないので、音声トラックを %1 本作りました").arg(created.size());
+    }
+    return ToolResult::ok(data, message);
 }
 
 // ---- 編集 ----
@@ -706,8 +719,9 @@ void registerTimelineTools(ToolRegistry &registry)
     {
         ToolDef d;
         d.name = QStringLiteral("timeline_insert");
-        d.description = QStringLiteral(
-            "ビンの素材をタイムラインへ置く。映像付きの素材は、対になる音声が下の音声トラックへ入る（グループになる）。位置が他のクリップと重なると失敗する");
+        d.description = QStringLiteral("ビンの素材をタイムラインへ置く。映像付きの素材は、対になる音声が下の音声トラックへ入る（グループになる）。対になる音声"
+                                       "トラックが無ければ作り、created_audio_tracks に track_id を返す"
+                                       "（作りたくない時は mode: video）。位置が他のクリップと重なると失敗する");
         d.inputSchema = Schema::object(
             merge(merge(merge({{QStringLiteral("bin_id"), Schema::str(QStringLiteral("素材の bin_id（media_list）"))},
                                {QStringLiteral("track_id"), Schema::integer(QStringLiteral("置くトラック。both・video は映像トラック、audio は音声トラック"))},

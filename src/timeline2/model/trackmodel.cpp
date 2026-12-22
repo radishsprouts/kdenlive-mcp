@@ -99,6 +99,9 @@ TrackModel::~TrackModel()
     if (!m_softDelete) {
         QScopedPointer<Mlt::Service> service(m_track->field());
         QScopedPointer<Mlt::Field> field(m_track->field());
+        if (pCore) {
+            pCore->pauseMonitorRendering();
+        }
         field->block();
         while (service != nullptr && service->is_valid()) {
             if (service->type() == mlt_service_transition_type) {
@@ -1809,6 +1812,7 @@ bool TrackModel::requestRemoveMix(std::pair<int, int> clipIds, Fun &undo, Fun &r
             // Delete transition
             Mlt::Transition &transition = *static_cast<Mlt::Transition *>(m_sameCompositions[clipIds.second]->getAsset());
             QScopedPointer<Mlt::Field> field(m_track->field());
+            pCore->pauseMonitorRendering();
             field->block();
             field->disconnect_service(transition);
             field->unblock();
@@ -2007,6 +2011,7 @@ bool TrackModel::requestClipMix(const QString &mixId, std::pair<int, int> clipId
                         }
                     }
                     std::unique_ptr<Mlt::Field> field(m_track->field());
+                    pCore->pauseMonitorRendering();
                     field->block();
                     if (m_sameCompositions.count(i.key()) > 0) {
                         // There is a mix at clip start, adjust direction
@@ -2084,6 +2089,7 @@ bool TrackModel::requestClipMix(const QString &mixId, std::pair<int, int> clipId
                         }
                     }
                     std::unique_ptr<Mlt::Field> field(m_track->field());
+                    pCore->pauseMonitorRendering();
                     field->block();
                     if (m_sameCompositions.count(i.key()) > 0) {
                         // There is a mix at clip start, adjust direction
@@ -2188,6 +2194,7 @@ bool TrackModel::requestClipMix(const QString &mixId, std::pair<int, int> clipId
             QModelIndex ix2 = ptr->makeClipIndexFromID(clipIds.first);
             Q_EMIT ptr->dataChanged(ix2, ix2, {TimelineModel::MixEndDurationRole});
             QScopedPointer<Mlt::Field> field(m_track->field());
+            pCore->pauseMonitorRendering();
             field->block();
             field->disconnect_service(transition);
             field->unblock();
@@ -2330,6 +2337,7 @@ bool TrackModel::deleteMix(int clipId, bool final, bool notify)
         if (final) {
             Mlt::Transition &transition = *static_cast<Mlt::Transition *>(m_sameCompositions[clipId]->getAsset());
             QScopedPointer<Mlt::Field> field(m_track->field());
+            pCore->pauseMonitorRendering();
             field->block();
             field->disconnect_service(transition);
             field->unblock();
@@ -2526,6 +2534,7 @@ void TrackModel::removeMix(const MixInfo &info)
     Q_ASSERT(m_sameCompositions.count(info.secondClipId) > 0);
     Mlt::Transition &transition = *static_cast<Mlt::Transition *>(m_sameCompositions[info.secondClipId]->getAsset());
     QScopedPointer<Mlt::Field> field(m_track->field());
+    pCore->pauseMonitorRendering();
     field->block();
     field->disconnect_service(transition);
     field->unblock();
@@ -2545,6 +2554,7 @@ void TrackModel::syncronizeMixes(bool finalMove)
             qDebug() << "=== CLIPS: " << firstClip << " / " << secondClipId << " ARE MISSING!!!!";
             Mlt::Transition &transition = *static_cast<Mlt::Transition *>(m_sameCompositions[secondClipId]->getAsset());
             QScopedPointer<Mlt::Field> field(m_track->field());
+            pCore->pauseMonitorRendering();
             field->lock();
             field->disconnect_service(transition);
             field->unlock();
@@ -2566,6 +2576,7 @@ void TrackModel::syncronizeMixes(bool finalMove)
         Mlt::Transition &transition = *static_cast<Mlt::Transition *>(m_sameCompositions[secondClipId]->getAsset());
         if (mixIn == mixOut) {
             QScopedPointer<Mlt::Field> field(m_track->field());
+            pCore->pauseMonitorRendering();
             field->lock();
             field->disconnect_service(transition);
             field->unlock();
@@ -2691,6 +2702,7 @@ bool TrackModel::loadMix(Mlt::Transition *t)
         cid2 = getClipByPosition(out, reverse ? 1 : 0);
         if (cid1 < 0 || cid2 < 0) {
             QScopedPointer<Mlt::Field> field(m_track->field());
+            pCore->pauseMonitorRendering();
             field->lock();
             field->disconnect_service(*t);
             field->unlock();
@@ -2709,6 +2721,7 @@ bool TrackModel::loadMix(Mlt::Transition *t)
             (m_allClips[cid1]->getPosition() + m_allClips[cid1]->getPlaytime()) > (m_allClips[cid2]->getPosition() + m_allClips[cid2]->getPlaytime())) {
             // Impossible mix, remove
             QScopedPointer<Mlt::Field> field(m_track->field());
+            pCore->pauseMonitorRendering();
             field->lock();
             field->disconnect_service(*t);
             field->unlock();
@@ -2800,6 +2813,7 @@ void TrackModel::switchMix(int cid, const QString &composition, Fun &undo, Fun &
     // Check if mix should be reversed
     bool reverse = m_allClips[cid]->getSubPlaylistIndex() == 0;
     Fun local_redo = [this, cid, composition, reverse]() {
+        pCore->pauseMonitorRendering();
         m_playlists[0].lock();
         m_playlists[1].lock();
         Mlt::Transition &transition = *static_cast<Mlt::Transition *>(m_sameCompositions[cid]->getAsset());
@@ -2832,6 +2846,7 @@ void TrackModel::switchMix(int cid, const QString &composition, Fun &undo, Fun &
         return true;
     };
     Fun local_undo = [this, cid, currentAsset, allParams, originTracks]() {
+        pCore->pauseMonitorRendering();
         m_playlists[0].lock();
         m_playlists[1].lock();
         Mlt::Transition &transition = *static_cast<Mlt::Transition *>(m_sameCompositions[cid]->getAsset());

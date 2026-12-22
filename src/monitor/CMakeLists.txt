@@ -26,6 +26,7 @@ set(kdenlive_SRCS
     monitor/abstractmonitor.cpp
     monitor/monitor.cpp
     monitor/monitormanager.cpp
+    monitor/mltrenderthread.cpp
     monitor/recmanager.cpp
     monitor/qmlmanager.cpp
     monitor/monitorproxy.cpp

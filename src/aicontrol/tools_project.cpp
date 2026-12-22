@@ -511,6 +511,8 @@ void toolAppQuit(const QJsonObject &args, ToolReply reply)
     }
     QJsonObject data;
     data.insert(QStringLiteral("quitting"), true);
+    // 終わったことは、終わった本人は返せない。呼ぶ側（中継サーバー）が、このプロセスが消えるのを待つ
+    data.insert(QStringLiteral("pid"), QCoreApplication::applicationPid());
     if (stoppedJobs > 0) {
         data.insert(QStringLiteral("stopped_recreatable_jobs"), stoppedJobs);
     }
@@ -681,8 +683,12 @@ void registerProjectTools(ToolRegistry &registry)
         ToolDef d;
         d.name = QStringLiteral("app_quit");
         d.description =
-            QStringLiteral("Kdenlive を終了する。未保存の変更があれば UNSAVED を返して終了しない（project_save で保存するか、捨ててよい時だけ force: true）。");
-        d.inputSchema = object({{QStringLiteral("force"), boolean(QStringLiteral("true なら未保存の変更を捨てて終了する"))}});
+            QStringLiteral("Kdenlive を終了する。未保存の変更があれば UNSAVED を返して終了しない（project_save で保存するか、捨ててよい時だけ force: true）。"
+                           "中継サーバー経由では、プロセスが消えるまで待って quit・exited・waited_seconds を返す（消えなければ exited: false・pid・reason）。"
+                           "窓口へ直接つなぐ時は待たずに pid を返すので、そのプロセスが消えるのを待つ");
+        d.inputSchema = object({{QStringLiteral("force"), boolean(QStringLiteral("true なら未保存の変更を捨てて終了する"))},
+                                {QStringLiteral("wait"), boolean(QStringLiteral("プロセスが消えるまで待つか（待つのは中継サーバー）。省略は true"))},
+                                {QStringLiteral("timeout_sec"), integer(QStringLiteral("待つ秒数 1〜300（中継サーバー）。省略は 60"))}});
         d.needsProject = false;
         d.async = toolAppQuit;
         registry.add(d);

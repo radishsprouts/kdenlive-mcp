@@ -3006,6 +3006,7 @@ void TimelineController::disablePreview(bool disable)
         if (!m_usePreview) {
             if (!m_model->buildPreviewTrack()) {
                 // preview track already exists, reconnect
+                pCore->pauseMonitorRendering();
                 m_model->m_tractor->lock();
                 m_model->previewManager()->reconnectTrack();
                 m_model->m_tractor->unlock();
@@ -3384,6 +3385,7 @@ void TimelineController::switchCompositing(bool enable)
     pCore->currentDoc()->setSequenceProperty(m_model->uuid(), QStringLiteral("compositing"), QString::number(enable));
     QScopedPointer<Mlt::Service> service(m_model->m_tractor->field());
     QScopedPointer<Mlt::Field> field(m_model->m_tractor->field());
+    pCore->pauseMonitorRendering();
     field->lock();
     while ((service != nullptr) && service->is_valid()) {
         if (service->type() == mlt_service_transition_type) {

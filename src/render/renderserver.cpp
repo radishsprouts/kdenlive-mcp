@@ -10,6 +10,10 @@
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QTimer>
+
+/** How long an abort waits for a job that is still starting */
+static constexpr int PendingAbortMs = 5000;
 
 RenderServer::RenderServer(QObject *parent)
     : QObject(parent)
@@ -93,7 +97,11 @@ void RenderServer::readMessages(QLocalSocket *socket)
 void RenderServer::handleJson(const QJsonObject &json, QLocalSocket *socket)
 {
     if (json.contains("url")) {
-        m_jobSocket[json.value("url").toString()] = socket;
+        const QString url = json.value("url").toString();
+        m_jobSocket[url] = socket;
+        if (m_pendingAborts.remove(url)) {
+            abortJob(url);
+        }
     }
     if (json.contains("setRenderingProgress")) {
         const QJsonObject obj = json.value("setRenderingProgress").toObject();
@@ -118,7 +126,13 @@ void RenderServer::abortJob(const QString &job)
         m_jobSocket[job]->write("abort");
         m_jobSocket[job]->flush();
     } else {
-        pCore->displayMessage(i18n("Can't open communication with render job %1", job), ErrorMessage);
+        // A job that was just started is not connected yet. Without this, the abort is lost and melt keeps running
+        m_pendingAborts.insert(job);
+        QTimer::singleShot(PendingAbortMs, this, [this, job]() {
+            if (m_pendingAborts.remove(job)) {
+                pCore->displayMessage(i18n("Can't open communication with render job %1", job), ErrorMessage);
+            }
+        });
     }
 }
 

@@ -33,6 +33,8 @@ public:
     /** @brief delete and rebuild consumer, for example when external display is switched */
     void resetConsumers(bool fullReset);
     void stopActiveMonitor();
+    /** @brief Stop the render threads of both monitors until the event loop is reached again */
+    void pauseRendering();
     void pauseActiveMonitor();
     AbstractMonitor *activeMonitor();
     /** Searches for a monitor with the given name.

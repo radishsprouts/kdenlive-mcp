@@ -1411,6 +1411,7 @@ QStringList TimelineFunctions::enableMultitrackView(const std::shared_ptr<Timeli
     // First, dis/enable track compositing
     QScopedPointer<Mlt::Service> service(timeline->m_tractor->field());
     Mlt::Field *field = timeline->m_tractor->field();
+    pCore->pauseMonitorRendering();
     field->block();
     while ((service != nullptr) && service->is_valid()) {
         if (service->type() == mlt_service_transition_type) {
@@ -2282,6 +2283,11 @@ bool TimelineFunctions::pasteClips(const std::shared_ptr<TimelineItemModel> &tim
         QString sourceFps = copiedItems.documentElement().attribute(QStringLiteral("fps"));
         double ratio = 1.;
         if (currentFps != sourceFps && !sourceFps.isEmpty()) {
+            if (pCore->isUnattended()) {
+                // Nobody can confirm that the clips or keyframes might be messed up
+                semaphore.release(1);
+                return false;
+            }
             if (KMessageBox::questionTwoActions(
                     pCore->window(),
                     i18n("The source project has a different framerate (%1fps) than your current project.<br/>Clips or keyframes might be messed up.",

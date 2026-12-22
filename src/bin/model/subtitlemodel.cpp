@@ -1245,10 +1245,20 @@ void SubtitleModel::jsontoSubtitle(const QJsonArray &data)
     }
     int line = saveSubtitleData(data, outFile);
     qDebug() << "Saving subtitle filter: " << outFile;
+    // Called on each subtitle edit: only pause the rendering when the filter list really changes
+    bool attached = false;
+    for (int i = 0; i < m_timeline->tractor()->filter_count() && !attached; i++) {
+        std::unique_ptr<Mlt::Filter> existing(m_timeline->tractor()->filter(i));
+        attached = existing->get_filter() == m_subtitleFilter->get_filter();
+    }
     if (line > 0) {
         m_subtitleFilter->set("av.filename", outFile.toUtf8().constData());
-        m_timeline->tractor()->attach(*m_subtitleFilter.get());
-    } else {
+        if (!attached) {
+            pCore->pauseMonitorRendering();
+            m_timeline->tractor()->attach(*m_subtitleFilter.get());
+        }
+    } else if (attached) {
+        pCore->pauseMonitorRendering();
         m_timeline->tractor()->detach(*m_subtitleFilter.get());
     }
 }

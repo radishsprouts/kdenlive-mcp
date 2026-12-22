@@ -317,6 +317,7 @@ void MixerWidget::setupFilters(Mlt::Tractor *service)
         if (m_levelFilter->is_valid()) {
             m_levelFilter->set("internal_added", 237);
             m_levelFilter->set("disable", 1);
+            pCore->pauseMonitorRendering();
             service->attach(*m_levelFilter.get());
         }
     }
@@ -326,6 +327,7 @@ void MixerWidget::setupFilters(Mlt::Tractor *service)
             m_balanceFilter->set("internal_added", 237);
             m_balanceFilter->set("start", 0.5);
             m_balanceFilter->set("disable", 1);
+            pCore->pauseMonitorRendering();
             service->attach(*m_balanceFilter.get());
         }
     }
@@ -338,6 +340,7 @@ void MixerWidget::setupFilters(Mlt::Tractor *service)
             if (m_manager->audioLevelV2()) {
                 m_monitorFilter->set("dbpeak", 1);
             }
+            pCore->pauseMonitorRendering();
             service->attach(*m_monitorFilter.get());
         }
     }

@@ -205,6 +205,8 @@ std::shared_ptr<EffectItemModel> EffectItemModel::construct(std::unique_ptr<Mlt:
 void EffectItemModel::plant(const std::weak_ptr<Mlt::Service> &service)
 {
     if (auto ptr = service.lock()) {
+        // The render threads read the filter list, and the frames in flight keep raw pointers to the filters
+        pCore->pauseMonitorRendering();
         int ret = ptr->attach(filter());
         Q_ASSERT(ret == 0);
     } else {
@@ -284,6 +286,7 @@ void EffectItemModel::plantClone(const std::weak_ptr<Mlt::Service> &service, int
                 effect->filter().set_in_and_out(in, out);
             }
             m_childEffects.insert(childId, effect);
+            pCore->pauseMonitorRendering();
             int ret = ptr->attach(effect->filter());
             if (ret == 0 && target > -1) {
                 ptr->move_filter(ptr->count() - 1, target);
@@ -299,6 +302,7 @@ void EffectItemModel::plantClone(const std::weak_ptr<Mlt::Service> &service, int
 void EffectItemModel::unplant(const std::weak_ptr<Mlt::Service> &service)
 {
     if (auto ptr = service.lock()) {
+        pCore->pauseMonitorRendering();
         int ret = ptr->detach(filter());
         Q_ASSERT(ret == 0);
     } else {
@@ -313,6 +317,7 @@ void EffectItemModel::unplantClone(const std::weak_ptr<Mlt::Service> &service)
         return;
     }
     if (auto ptr = service.lock()) {
+        pCore->pauseMonitorRendering();
         int ret = ptr->detach(filter());
         Q_ASSERT(ret == 0);
         if (!ptr->property_exists("_childid")) {
