@@ -16,6 +16,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { quitAndCheck, readCallLog } from './smoke_exit.mjs';
 import { workPlayback } from './smoke_playback.mjs';
+import { workDialog } from './smoke_dialog.mjs';
 import { checkEngineStopped, workTts } from './smoke_tts.mjs';
 
 const argv = process.argv.slice(2);
@@ -1253,6 +1254,7 @@ async function main() {
   await work6b({ workDir, histCount });
   await workFixes({ workDir, tokenValue: token });
   await workTts({ call, expectOk, expectError, record, workDir, ffmpeg, keep, ttsMode: '' });
+  await workDialog({ call, expectOk, record, media });
   await workPlayback({ call, expectOk, record, media });
   {
     const log = readCallLog(port);

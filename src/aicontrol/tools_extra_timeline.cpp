@@ -22,6 +22,7 @@
 #include "undohelper.hpp"
 #include "utils/gentime.h"
 
+#include <QDomDocument>
 #include <QHash>
 #include <QMap>
 #include <QPoint>
@@ -714,6 +715,15 @@ ToolResult timelinePaste(const QJsonObject &args)
     Fun redo = []() { return true; };
     if (!TimelineFunctions::pasteClips(tl, clipboards().value(copyId), trackId, position, undo, redo, 0, -1, false)) {
         undo();
+        QDomDocument copied;
+        copied.setContent(clipboards().value(copyId));
+        const QString sourceFps = copied.documentElement().attribute(QStringLiteral("fps"));
+        const QString currentFps = QString::number(pCore->getCurrentFps());
+        if (!sourceFps.isEmpty() && sourceFps != currentFps) {
+            return ToolResult::fail(Code::Failed, QStringLiteral("コピー元のプロジェクト（%1 fps）と今のプロジェクト（%2 fps）のフレームレートが違うので、"
+                                                                 "貼り付けませんでした。同じフレームレートのプロジェクトで貼ってください")
+                                                      .arg(sourceFps, currentFps));
+        }
         return ToolResult::fail(
             Code::Failed, QStringLiteral("貼り付けられませんでした。貼る位置が他のクリップと重なっている、またはトラックの種類が合わない可能性があります"));
     }
