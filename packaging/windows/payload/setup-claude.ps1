@@ -68,10 +68,14 @@ function Invoke-Claude([string]$claude, [string[]]$arguments) {
     # 標準エラーの出力を例外にしない（成否は終了コードで見る）
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
+    # claude は UTF-8 で書き出す。日本語の Windows の既定（CP932）で読むと、パスの日本語が化けて自分の登録か見分けられない
+    $encoding = [Console]::OutputEncoding
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
     try {
         $output = & $claude @arguments 2>&1 | ForEach-Object { "$_" }
         return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($output -join "`n") }
     } finally {
+        try { [Console]::OutputEncoding = $encoding } catch { }
         $ErrorActionPreference = $previous
     }
 }
