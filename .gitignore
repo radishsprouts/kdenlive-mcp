@@ -4,6 +4,7 @@
 # restrict the rule for build folders to the root
 # level to avoid exclusion of eg. timeline2/model/builders/
 /build*/
+/make-installer.local.bat
 
 CMakeLists.txt.user*
 *.kdev4

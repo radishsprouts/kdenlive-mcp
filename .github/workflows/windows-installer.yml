@@ -18,6 +18,8 @@
 #   （その分、時間が増える）。
 #
 # 署名はしない（SmartScreen の警告が出る。リリースの説明の雛形に書いてある）。
+# 再配布できない設定（nonfree）の FFmpeg が入った時は、上げる前に止める。Craft のキャッシュの FFmpeg は
+# nonfree 付きなので、配るインストーラは今のところ手元の make-installer.bat で作る。
 name: windows-installer
 
 on:
@@ -34,7 +36,7 @@ permissions:
   contents: read
 
 env:
-  # Craft のキャッシュの版を変えた時などに、actions/cache を作り直すための印
+  # Craft のキャッシュのバージョンを変えた時などに、actions/cache を作り直すための印
   CRAFT_CACHE_EPOCH: v1
 
 jobs:
@@ -161,6 +163,14 @@ jobs:
           Get-ChildItem $out | Format-Table Name, Length
           if (-not (Get-ChildItem $out -Filter *.exe)) { throw 'インストーラ（.exe）が見つからない' }
           Get-ChildItem $out -Filter *.sha256 | ForEach-Object { Get-Content $_.FullName }
+
+      - name: FFmpeg が再配布できる設定か確かめる
+        shell: pwsh
+        run: |
+          $bin = 'C:\CR\windows-mingw_64-gcc\bin'
+          $env:PATH = "$bin;$env:PATH"
+          $license = (& "$bin\ffmpeg.exe" -hide_banner -L) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $license -match 'nonfree') { throw 'FFmpeg が再配布できない設定です' }
 
       - name: ディスクの空きを記録する（終了時）
         if: always()

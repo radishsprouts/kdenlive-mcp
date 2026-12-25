@@ -1,0 +1,74 @@
+﻿Kdenlive（MCP 対応版）に入っているソフトウェアと、ソースの入手先
+Software included in this distribution, and where to get the source
+====================================================================
+
+■ このソフトのライセンス / License
+
+Kdenlive と、このバージョンで足した AI の窓口（MCP）は、GNU General Public License バージョン 3 で配布しています。
+だれでも、同じ条件で、使う・調べる・変える・配ることができます。保証はありません。
+全文は、このフォルダの COPYING と kdenlive フォルダにあります。
+
+このバージョンを作った時のソース一式は、インストール先の source\kdenlive-mcp-source.zip にあります。
+本家（変更前）の Kdenlive: https://invent.kde.org/multimedia/kdenlive
+
+このバージョンは、本家の Kdenlive を変更したものです。KDE が作った・確認したものではありません。
+
+
+■ ビルドの手順と、ライブラリに当てた修正 / Build recipes and patches
+
+ライブラリは KDE Craft で作っています。作り方と、当てた修正（パッチ）は次の場所にあります。
+https://invent.kde.org/packaging/craft-blueprints-kde/-/tree/@BLUEPRINTS@
+
+FFmpeg は、--enable-nonfree を外して、GPL バージョン 3 で配れる設定で作っています。
+手順は source\kdenlive-mcp-source.zip の packaging/windows/build-ffmpeg.ps1 にあります。
+
+
+■ 一緒に入れている物 / Bundled tools
+
+7-Zip (7za.exe。インストーラーの中で使用)    GNU LGPL
+    https://www.7-zip.org/  https://github.com/ip7z/7zip
+NSIS (インストーラー)    zlib/libpng ほか
+    https://nsis.sourceforge.io/
+MinGW-w64 の実行時ライブラリ (bin の libgcc・libstdc++・libwinpthread・libgomp)    GPL 3 + GCC Runtime Library Exception ほか（runtime フォルダ）
+    https://ftp.gnu.org/gnu/gcc/gcc-14.2.0/  https://github.com/mingw-w64/mingw-w64/tree/v12.0.0
+Eclipse Temurin の Java 実行環境 (mcp\jre)    GPL 2 + Classpath Exception（mcp\jre\legal フォルダ）
+    https://adoptium.net/  https://github.com/adoptium/jdk25u
+whisper.cpp / ggml (mcp\whisper)    MIT
+    https://github.com/ggml-org/whisper.cpp
+Microsoft Visual C++ の実行時ライブラリ (mcp\whisper の msvcp140.dll・vcruntime140*.dll・vcomp140.dll)
+    Visual Studio の再配布可能な部品（VC\Redist）を、そのまま入れています。
+
+
+■ 中継サーバーの部品 (mcp\mcp-debugbridge-relay*.jar) / Relay components
+
+Apache License 2.0（mcp-relay\Apache-2.0.txt）:
+    Netty 4.1  https://github.com/netty/netty
+    Gson  https://github.com/google/gson
+    Jackson annotations  https://github.com/FasterXML/jackson-annotations
+    Error Prone annotations  https://github.com/google/error-prone
+    JCTools  https://github.com/JCTools/JCTools
+    jose4j  https://bitbucket.org/b_c/jose4j
+    ExpiringMap  https://github.com/jhalterman/expiringmap
+    aircompressor  https://github.com/airlift/aircompressor
+    fastutil  https://github.com/CloudburstMC/fastutil
+    CloudburstMC Protocol / Network / NBT / Natives  https://github.com/CloudburstMC
+MIT ほか:
+    CloudburstMC math  https://github.com/CloudburstMC/math
+    SLF4J  https://www.slf4j.org/
+    Bouncy Castle  https://www.bouncycastle.org/
+    plog  https://github.com/SergiusTheBest/plog
+BSD:
+    usrsctp  https://github.com/sctplab/usrsctp
+    libsrtp  https://github.com/cisco/libsrtp
+OpenSSL (Apache License 2.0)  https://github.com/openssl/openssl
+Mozilla Public License 2.0（ソースは次の場所で入手できます）:
+    libdatachannel-java  https://github.com/pschichtel/libdatachannel-java
+    libdatachannel  https://github.com/paullouisageneau/libdatachannel
+    libjuice  https://github.com/paullouisageneau/libjuice
+
+
+■ ライブラリとソースの入手先 / Libraries and source locations
+
+ライセンスの文は、このフォルダの、同じ名前のフォルダにあります。
+
+@PACKAGES@

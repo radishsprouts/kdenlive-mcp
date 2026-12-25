@@ -1,5 +1,54 @@
 ![](data/pics/kdenlive-logo.png)
 
+# Kdenlive (MCP)
+
+[Kdenlive](https://kdenlive.org) 26.08 に、AI から操作できる窓口（[MCP](https://modelcontextprotocol.io) サーバー）を足した **非公式の改変版** です。
+KDE や Kdenlive の開発チームが作った・確認したものではありません。この版の不具合を、Kdenlive の公式の窓口へ報告しないでください。
+
+*An unofficial modified build of Kdenlive 26.08 with a built-in MCP server, so AI clients can edit videos in the running application. Not made or endorsed by KDE or the Kdenlive team.*
+
+## 元の Kdenlive との違い
+
+- 起動中の Kdenlive が `http://127.0.0.1:8767/mcp`（Streamable HTTP）で待ち受けます。AI は、素材の読み込み、カット、字幕、エフェクト、音量、書き出し、画面の確認などを行えます。編集は「元に戻す」の履歴に入ります
+- 素材の解析（無音・場面の切り替わり・音量・拍）、文字起こし（whisper.cpp）、読み上げと立ち絵の口パク（VOICEVOX）のツールがあります
+- AI の操作と再生が重なった時に落ちる問題などを直してあります
+- 編集の画面と機能は、元の Kdenlive と同じです
+
+窓口のコードは [`src/aicontrol/`](src/aicontrol)、疎通試験は [`tools/ai-control-smoke/`](tools/ai-control-smoke) にあります。
+
+## 使い方
+
+1. インストーラーで Kdenlive (MCP) を入れます（Windows 64 ビット）
+2. スタートメニューの「Kdenlive (MCP)」→「AI とつなぐ設定」を開くと、Claude Code と Claude Desktop に登録されます
+3. Claude を起動し直して、「Kdenlive を起動して、今の状態を教えて」と頼みます
+
+詳しい説明は [`packaging/windows/payload/README.txt`](packaging/windows/payload/README.txt) にあります。
+
+ほかの MCP クライアントから直接つなぐ時は、HTTP の `Authorization: Bearer <トークン>` が要ります。トークンは起動のたびに作られ、`~/.mcp-debugbridge/tokens/` に書かれます。
+
+### 安全のための作り
+
+- 待ち受けは `127.0.0.1`（同じ PC の中）だけです。接続にはトークンが要ります
+- 窓口は起動すると常に開きます。止めるには、環境変数 `KDENLIVE_AI_CONTROL` を `0` にして起動します
+
+## インストーラーを作る
+
+[Craft](https://community.kde.org/Craft)（MinGW）で Kdenlive をビルドできる環境で、`make-installer.bat` を実行します。Craft の場所などは、同じフォルダの `make-installer.local.bat`（git に入れない）で指定します。
+
+```bat
+set "KDENLIVE_CRAFT_ROOT=C:\CraftRoot"
+```
+
+指定できる項目は [`packaging/windows/make-installer.ps1`](packaging/windows/make-installer.ps1) の先頭にあります。
+
+## ライセンス
+
+元の Kdenlive と同じ GPL-3.0-only（または KDE e.V. が認めた後のバージョン）です。文は [`LICENSES/`](LICENSES) にあります。
+
+---
+
+以下は、元の Kdenlive の README です。
+
 # Kdenlive
 
 Kdenlive is a powerful, free and open-source video editor that brings professional-grade video editing capabilities to everyone. Whether you're creating a simple family video or working on a complex project, Kdenlive provides the tools you need to bring your vision to life.
