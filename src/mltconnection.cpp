@@ -18,6 +18,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include <QTextStream>
 #include <QtConcurrent/QtConcurrentRun>
 
+#include <algorithm>
 #include <clocale>
 #include <lib/localeHandling.h>
 #include <mlt++/MltFactory.h>
@@ -53,6 +54,7 @@ static void mlt_log_handler(void *service, int mlt_level, const char *format, va
 }
 
 #ifdef Q_OS_WIN
+#include <framework/mlt_factory.h>
 #include <windows.h>
 static QString getShortPath(const QString &longPath)
 {
@@ -65,6 +67,11 @@ static QString getShortPath(const QString &longPath)
         }
     }
     return longPath;
+}
+
+static bool isAscii(const QString &text)
+{
+    return std::all_of(text.cbegin(), text.cend(), [](QChar c) { return c.unicode() < 128; });
 }
 #endif
 
@@ -81,13 +88,19 @@ MltConnection::MltConnection(const QString &mltPath)
     locateMeltAndProfilesPath(mltPath);
 
 #ifdef Q_OS_WIN
+    // 8.3 short names are disabled on many volumes. The path then keeps its non-ASCII characters.
+    QByteArray mltDataUtf8;
     {
         QString profilesDir = KdenliveSettings::mltpath();
         if (QFile::exists(profilesDir)) {
             QString shortProfilePath = getShortPath(profilesDir);
             QString shortMltDataPath = getShortPath(QDir(profilesDir).absoluteFilePath(QStringLiteral("..")));
-            _wputenv_s(L"MLT_PROFILES_PATH", shortProfilePath.toStdWString().c_str());
-            _wputenv_s(L"MLT_DATA", shortMltDataPath.toStdWString().c_str());
+            if (isAscii(shortProfilePath) && isAscii(shortMltDataPath)) {
+                _wputenv_s(L"MLT_PROFILES_PATH", shortProfilePath.toStdWString().c_str());
+                _wputenv_s(L"MLT_DATA", shortMltDataPath.toStdWString().c_str());
+            } else {
+                mltDataUtf8 = QDir::cleanPath(QDir(profilesDir).absoluteFilePath(QStringLiteral(".."))).toUtf8();
+            }
         }
     }
 #endif
@@ -95,6 +108,12 @@ MltConnection::MltConnection(const QString &mltPath)
     // After initialising the MLT factory, set the locale back from user default to C
     // to ensure numbers are always serialised with . as decimal point.
     m_repository = std::unique_ptr<Mlt::Repository>(Mlt::Factory::init());
+#ifdef Q_OS_WIN
+    if (!mltDataUtf8.isEmpty()) {
+        // MLT fills this in with the ANSI code page, but opens the files below it as UTF-8
+        mlt_environment_set("MLT_DATA", mltDataUtf8.constData());
+    }
+#endif
 
 #ifdef Q_OS_FREEBSD
     setlocale(MLT_LC_CATEGORY, nullptr);
