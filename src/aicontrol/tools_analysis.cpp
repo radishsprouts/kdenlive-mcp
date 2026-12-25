@@ -14,6 +14,7 @@
  */
 
 #include "beats.h"
+#include "externaltools.h"
 #include "toolcore.h"
 
 #include "bin/projectclip.h"
@@ -780,18 +781,6 @@ bool normalizeParams(const QString &kind, const QJsonObject &args, QJsonObject &
     return false;
 }
 
-QString whisperCliPath()
-{
-    const QString env = qEnvironmentVariable("KDENLIVE_AI_WHISPER_CLI");
-    return env.isEmpty() ? QStringLiteral("whisper-cli.exe") : QDir::fromNativeSeparators(env);
-}
-
-QString whisperModelPath()
-{
-    const QString env = qEnvironmentVariable("KDENLIVE_AI_WHISPER_MODEL");
-    return env.isEmpty() ? QStringLiteral("ggml-large-v3-turbo.bin") : QDir::fromNativeSeparators(env);
-}
-
 // ---- ffmpeg の解析（無音・話している区間・場面転換・ラウドネス）----
 
 QStringList ffmpegBase(const Job &job)
@@ -1227,7 +1216,7 @@ void finishTranscribe(const std::shared_ptr<Job> &job)
     gpu.insert(QStringLiteral("device"), job->gpuName);
     gpu.insert(QStringLiteral("confirmed"), true);
     r.insert(QStringLiteral("gpu"), gpu);
-    r.insert(QStringLiteral("model"), whisperModelPath());
+    r.insert(QStringLiteral("model"), ExternalTools::whisperModel());
     r.insert(QStringLiteral("analyzed_start"), round3(job->start));
     r.insert(QStringLiteral("analyzed_end"), round3(job->end));
     r.insert(QStringLiteral("file_duration_seconds"), round3(job->fileDuration));
@@ -1240,9 +1229,9 @@ void finishTranscribe(const std::shared_ptr<Job> &job)
 void startWhisper(const std::shared_ptr<Job> &job)
 {
     const QJsonObject &p = job->params;
-    QStringList args = {QStringLiteral("-m"),  whisperModelPath(),     QStringLiteral("-f"),
-                        job->wavPath,          QStringLiteral("-l"),   p.value(QStringLiteral("language")).toString(),
-                        QStringLiteral("-oj"), QStringLiteral("-ojf"), QStringLiteral("-of"),
+    QStringList args = {QStringLiteral("-m"),  ExternalTools::whisperModel(), QStringLiteral("-f"),
+                        job->wavPath,          QStringLiteral("-l"),          p.value(QStringLiteral("language")).toString(),
+                        QStringLiteral("-oj"), QStringLiteral("-ojf"),        QStringLiteral("-of"),
                         job->whisperPrefix,    QStringLiteral("-pp")};
     if (p.value(QStringLiteral("max_segment_chars")).toInt() > 0) {
         args << QStringLiteral("-ml") << QString::number(p.value(QStringLiteral("max_segment_chars")).toInt());
@@ -1254,7 +1243,7 @@ void startWhisper(const std::shared_ptr<Job> &job)
     job->progress = 8;
     job->logTail.clear();
     spawn(
-        job, whisperCliPath(), args, [](const QString &) {}, [job](const QString &line) { handleWhisperLine(job, line); },
+        job, ExternalTools::whisperCli(), args, [](const QString &) {}, [job](const QString &line) { handleWhisperLine(job, line); },
         [job](int code, QProcess::ExitStatus status) {
             if (!job->running()) {
                 return;
@@ -1421,8 +1410,8 @@ void runJob(const QString &kind, const QJsonObject &args, ToolReply reply)
 
     QString extra;
     if (kind == QLatin1String("transcribe")) {
-        const QString cli = whisperCliPath();
-        const QString model = whisperModelPath();
+        const QString cli = ExternalTools::whisperCli();
+        const QString model = ExternalTools::whisperModel();
         if (!QFileInfo::exists(cli)) {
             reply(ToolResult::fail(Code::NotReady, QStringLiteral("文字起こしの実行ファイル（whisper.cpp の Vulkan 版 whisper-cli.exe）がありません: "
                                                                   "%1。環境変数 KDENLIVE_AI_WHISPER_CLI で置き場所を指定できます。"

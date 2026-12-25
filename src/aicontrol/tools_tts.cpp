@@ -12,6 +12,7 @@
  * - 並べた後の立ち絵の口パクは tools_portrait.cpp（buildPortraits）
  */
 
+#include "externaltools.h"
 #include "ttscommon.h"
 
 #include "bin/clipcreator.hpp"
@@ -201,12 +202,6 @@ void loadCharacters(std::function<void(bool, const QString &)> done)
 
 // ---- 口調の表 ----
 
-QString toneTablePath()
-{
-    const QString env = qEnvironmentVariable("KDENLIVE_AI_VOICEVOX_CHARACTERS");
-    return env.isEmpty() ? QStringLiteral("voicevox-characters.md") : env;
-}
-
 QString normalizedName(const QString &name)
 {
     QString n = name.normalized(QString::NormalizationForm_KC);
@@ -217,7 +212,7 @@ QString normalizedName(const QString &name)
 /** キャラクターの口調の節（表の見出しから次の見出しまで）。表に無ければ空 */
 QString toneSection(const QString &characterName, bool &tableExists)
 {
-    QFile file(toneTablePath());
+    QFile file(ExternalTools::voicevoxCharacters());
     tableExists = file.open(QIODevice::ReadOnly);
     if (!tableExists) {
         return QString();
@@ -1595,7 +1590,7 @@ void ttsSpeakers(const QJsonObject &args, ToolReply reply)
                                  tableExists ? QStringLiteral("口調の表（voicevox-characters."
                                                               "md）にこのキャラクターの記載がありません。一人称・語尾を創作せず、中立な話し方で書いてください")
                                              : QStringLiteral("口調の表が読めません（%1）。環境変数 KDENLIVE_AI_VOICEVOX_CHARACTERS で場所を指定できます")
-                                                   .arg(toneTablePath()));
+                                                   .arg(ExternalTools::voicevoxCharacters()));
                     }
                 }
                 list.append(o);
@@ -1604,7 +1599,7 @@ void ttsSpeakers(const QJsonObject &args, ToolReply reply)
             data.insert(QStringLiteral("characters"), list);
             data.insert(QStringLiteral("count"), list.size());
             data.insert(QStringLiteral("engine"), engine.toJson());
-            data.insert(QStringLiteral("tone_table"), toneTablePath());
+            data.insert(QStringLiteral("tone_table"), ExternalTools::voicevoxCharacters());
             Voicevox::touchIdle();
             reply(ToolResult::ok(data, QStringLiteral("台本は、話者のキャラクターの口調（tone）を守って書いてください（例: ずんだもんは「〜のだ」）")));
         });

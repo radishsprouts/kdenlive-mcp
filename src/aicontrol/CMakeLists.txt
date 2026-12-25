@@ -6,6 +6,7 @@ set(kdenlive_SRCS
   aicontrol/aicontrolserver.cpp
   aicontrol/beats.cpp
   aicontrol/calllog.cpp
+  aicontrol/externaltools.cpp
   aicontrol/mcpdispatcher.cpp
   aicontrol/mcphttpserver.cpp
   aicontrol/relaytoken.cpp

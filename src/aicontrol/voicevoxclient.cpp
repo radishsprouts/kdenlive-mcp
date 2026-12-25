@@ -4,6 +4,8 @@
 
 #include "voicevoxclient.h"
 
+#include "externaltools.h"
+
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -248,10 +250,10 @@ void startEngine()
     s.starting = true;
     s.pollBusy = false;
     s.startTimer.start();
-    p->setProgram(enginePath());
+    p->setProgram(ExternalTools::voicevoxEngine());
     p->setArguments({QStringLiteral("--use_gpu"), QStringLiteral("--host"), QStringLiteral("127.0.0.1"), QStringLiteral("--port"),
                      QString::number(url.port(50021)), QStringLiteral("--output_log_utf8")});
-    p->setWorkingDirectory(QFileInfo(enginePath()).absolutePath());
+    p->setWorkingDirectory(QFileInfo(ExternalTools::voicevoxEngine()).absolutePath());
 #ifdef Q_OS_WIN
     // 窓（コンソール）を出さない
     p->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) { args->flags |= 0x08000000UL; });
@@ -284,7 +286,8 @@ void startEngine()
         s.proc = nullptr;
         s.starting = false;
         p->deleteLater();
-        resolveWaiters(failInfo(QStringLiteral("NOT_READY"), QStringLiteral("VOICEVOX のエンジンを起動できませんでした: %1（%2）").arg(err, enginePath())));
+        resolveWaiters(failInfo(QStringLiteral("NOT_READY"),
+                                QStringLiteral("VOICEVOX のエンジンを起動できませんでした: %1（%2）").arg(err, ExternalTools::voicevoxEngine())));
         return;
     }
     if (!s.poll) {
@@ -323,17 +326,6 @@ QString baseUrl()
         url.chop(1);
     }
     return url;
-}
-
-QString enginePath()
-{
-    const QString env = qEnvironmentVariable("KDENLIVE_AI_VOICEVOX_ENGINE");
-    QString path = env.isEmpty() ? QStringLiteral("C:/Program Files/VOICEVOX/run.exe") : env.trimmed();
-    // フォルダを渡された時は、その中の run.exe を使う
-    if (QFileInfo(path).isDir()) {
-        path = QFileInfo(path).absoluteFilePath() + QStringLiteral("/run.exe");
-    }
-    return path;
 }
 
 QString encodeQuery(const QString &text)
@@ -383,11 +375,11 @@ void ensureEngine(std::function<void(const EngineInfo &)> done)
             done(info);
             return;
         }
-        if (!QFileInfo::exists(enginePath())) {
+        if (!QFileInfo::exists(ExternalTools::voicevoxEngine())) {
             done(failInfo(QStringLiteral("NOT_READY"),
                           QStringLiteral("VOICEVOX のエンジンがありません: %1。環境変数 KDENLIVE_AI_VOICEVOX_ENGINE で run.exe の場所を指定できます。"
                                          "VOICEVOX の取得・更新は窓口では行いません")
-                              .arg(enginePath())));
+                              .arg(ExternalTools::voicevoxEngine())));
             return;
         }
         s.waiters.append(done);

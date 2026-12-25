@@ -84,7 +84,6 @@ struct Reply
 };
 
 QString baseUrl();
-QString enginePath();
 
 /** エンジンを使える状態にする。答えていれば何もしない。起動した時は GPU で動いているかを確かめ、違えば止めて NOT_ON_GPU */
 void ensureEngine(std::function<void(const EngineInfo &)> done);

@@ -928,7 +928,7 @@ async function main() {
     await expectError('transcript_search (無い job_id は NOT_FOUND)', 'transcript_search', { job_id: 'analysis-9999', query: 'a' }, 'NOT_FOUND');
     await expectError('transcript_search (文字起こしでない JSON は BAD_ARGUMENT)', 'transcript_search', { path: join(workDir, 'save', 'smoke.kdenlive.json'), query: 'a' }, 'BAD_ARGUMENT');
   } else {
-    record('transcribe (日本語の音声)', false, `試験用の音声が無い: ${jaWav}`);
+    console.log('日本語の音声（--ja-wav）が無いので、文字起こしの試験は行わない');
   }
 
   // ================= 足した 10 件（kdenlive-mcp-gaps） =================
@@ -1177,7 +1177,7 @@ async function main() {
       d.state === 'finished' && d.gpu?.confirmed === true && (d.segments ?? []).every((s) => s.start >= 599 && s.end <= 631) ? null : JSON.stringify(d).slice(0, 300));
     console.log(`  (参考) 長い素材の文字起こし: ${String(longTr.data.text ?? '').slice(0, 120)}`);
   } else {
-    console.log(`長い素材が無いので、長い素材の試験は行わない: ${longPath}`);
+    console.log('長い素材（--long）が無いので、長い素材の試験は行わない');
   }
 
   // ---- audio_duck ----

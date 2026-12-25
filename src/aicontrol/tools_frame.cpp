@@ -1355,8 +1355,8 @@ void registerFrameTools(ToolRegistry &registry)
     {
         ToolDef d;
         d.name = QStringLiteral("monitor_seek");
-        d.description = QStringLiteral(
-            "プロジェクトモニター（利用者が見ている画面）の再生位置を合わせる。編集の結果を利用者に見せたい位置へ動かす用。画像で見たい時は frame_preview を使う");
+        d.description = QStringLiteral("プロジェクトモニター（利用者が見ている画面）の再生位置を合わせる。編集の結果を利用者に見せたい位置へ動かす用。画像で見"
+                                       "たい時は frame_preview を使う");
         d.inputSchema =
             object({{QStringLiteral("position"), num(QStringLiteral("位置（秒）。position_frame でフレーム指定も可"))}}, {QStringLiteral("position")});
         d.sync = toolMonitorSeek;
