@@ -268,13 +268,14 @@ function Write-SilentWav([string]$path) {
 function Test-MediaImport([int]$port, [string]$token, [string]$folder) {
     $wav = Join-Path $folder '確認 音声.wav'
     Write-SilentWav $wav
+    $path = $wav.Replace('\', '/')
+    $request = '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"media_import","arguments":{"paths":["' + $path + '"]}}}'
+    # 窓口は、最初のプロジェクトが開くより先に答え始める。開くまでは NO_PROJECT か BUSY が返る
     $deadline = (Get-Date).AddSeconds(60)
-    while ((Invoke-CheckTool $port $token '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kdenlive_status","arguments":{}}}') -notmatch '\\*"loading\\*":\s*false') {
+    while (($reply = Invoke-CheckTool $port $token $request) -match '"code":\s*"(NO_PROJECT|BUSY)"') {
         if ((Get-Date) -gt $deadline) { throw '作った Kdenlive のプロジェクトが、1 分待っても開きません' }
         Start-Sleep -Milliseconds 500
     }
-    $path = $wav.Replace('\', '/')
-    $reply = Invoke-CheckTool $port $token ('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"media_import","arguments":{"paths":["' + $path + '"]}}}')
     if ($reply -notmatch 'bin_id') { throw "作った Kdenlive が素材を読み込めません: $reply" }
 }
 
