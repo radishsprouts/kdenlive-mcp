@@ -5572,9 +5572,9 @@ void MainWindow::checkMaxCacheSize()
                             // Propose update
                             QAction *updateAction = new QAction(i18n("Go to download page"), this);
                             connect(updateAction, &QAction::triggered, this, []() {
-                                QDesktopServices::openUrl(
-                                    QUrl(QStringLiteral("https://kdenlive.org/download?mtm_campaign=kdenlive_inapp&mtm_kwd=update_reminder&mtm_content=%1")
-                                             .arg(KAboutData::applicationData().version())));
+                                // Unofficial modified build: updates are on this build's Releases page,
+                                // not the official Kdenlive download page.
+                                QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/radishsprouts/kdenlive-mcp/releases/latest")));
                             });
                             QAction *abortAction = new QAction(i18n("Never check again"), this);
                             connect(abortAction, &QAction::triggered, this, []() { KdenliveSettings::setCheckForUpdate(false); });

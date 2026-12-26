@@ -1,0 +1,41 @@
+Kdenlive (MCP) — ライセンス / License
+=====================================
+
+これは、動画編集ソフト Kdenlive を変更した非公式の版です。
+KDE や Kdenlive の開発チームが作った・確認したものではありません。
+This is an unofficial modified build of Kdenlive. It is not made or
+endorsed by KDE or the Kdenlive team.
+
+■ Kdenlive と、この版で足した AI の窓口（MCP）
+
+GNU General Public License バージョン 3（または KDE e.V. が認めた
+後のバージョン）で配布しています。だれでも、同じ条件で、使う・
+調べる・変える・配ることができます。保証はありません。
+
+全文は、インストール先の licenses フォルダ（COPYING と kdenlive
+フォルダ）にあります。この版を作った時のソース一式は、同じく
+インストール先の source フォルダに入っています。
+
+Kdenlive and the MCP interface added in this build are distributed
+under the GNU General Public License version 3 (or a later version
+approved by KDE e.V.). You may use, study, modify and redistribute
+them under the same terms. There is no warranty. The full text is in
+the licenses folder of the installation, and the corresponding source
+is in the source folder.
+
+■ 一緒に入っている物
+
+中継サーバー、Java の実行環境、文字起こしの道具、ライブラリなど、
+それぞれのライセンスで配布されている物が入っています。一覧と
+ライセンスの文、ソースの入手先は、インストール先の
+licenses\THIRD-PARTY.txt と licenses フォルダにあります。
+
+Bundled components (the relay server, the Java runtime, the
+transcription tool, libraries) are distributed under their own
+licenses. See licenses\THIRD-PARTY.txt in the installation for the
+list, the license texts and where to get the source.
+
+「Kdenlive」の名前とロゴは、元のプロジェクトのものです。この版は
+元のプロジェクトとは関係ありません。
+The Kdenlive name and logo belong to the original project. This build
+is not affiliated with it.

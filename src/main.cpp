@@ -286,11 +286,18 @@ int main(int argc, char *argv[])
     KLocalizedString::setApplicationDomain("kdenlive");
 
     // Create KAboutData
-    QString otherText = i18n("Please report bugs to <a href=\"%1\">%2</a>", QStringLiteral("https://bugs.kde.org/enter_bug.cgi?product=kdenlive"),
-                             QStringLiteral("https://bugs.kde.org/"));
+    // This is an unofficial modified build (MCP interface added). It is not made or endorsed
+    // by KDE or the Kdenlive team, so bug reports go to this build's repository, not bugs.kde.org.
+    QString otherText = i18n("This is an unofficial modified build of Kdenlive with an MCP interface for AI clients. "
+                             "It is not made or endorsed by KDE or the Kdenlive team. "
+                             "Please report bugs in this build to <a href=\"%1\">%2</a>, not to the official Kdenlive channels.",
+                             QStringLiteral("https://github.com/radishsprouts/kdenlive-mcp/issues"),
+                             QStringLiteral("https://github.com/radishsprouts/kdenlive-mcp/issues"));
 
-    KAboutData aboutData(QByteArray("kdenlive"), i18n("Kdenlive"), KDENLIVE_VERSION, i18n("An open source video editor."), KAboutLicense::GPL_V3,
-                         i18n("Copyright © 2007–2025 Kdenlive authors"), otherText, QStringLiteral("https://kdenlive.org"));
+    KAboutData aboutData(QByteArray("kdenlive"), i18n("Kdenlive (MCP)"), KDENLIVE_VERSION,
+                         i18n("An open source video editor (unofficial modified build with an MCP interface)."), KAboutLicense::GPL_V3,
+                         i18n("Copyright © 2007–2025 Kdenlive authors\nMCP interface and modifications © 2026 radishsprouts"), otherText,
+                         QStringLiteral("https://github.com/radishsprouts/kdenlive-mcp"));
     // main developers (alphabetical)
     aboutData.addAuthor(i18n("Jean-Baptiste Mardelle"), i18n("Core team member, main developer and maintainer, MLT, and KDE SC 4 / KF5 port"), QStringLiteral("jb@kdenlive.org"));
     // active developers with major involvement

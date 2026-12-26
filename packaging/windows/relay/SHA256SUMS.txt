@@ -1,0 +1,2 @@
+6ac756c32e7aaad2c26d4480fd3674ad45c414059fd487cedfa46c89de0df929  mcp-debugbridge-relay.jar
+dd0820ded2db1ca8c51e58913044a938307743ead709718bec10244a237c02ad  mcp-debugbridge-relay-impl.jar

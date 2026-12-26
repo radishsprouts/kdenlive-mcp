@@ -7,18 +7,34 @@
 #   3. Craft の場所を PATH から外して起動し、AI の窓口が答えることと、日本語のフォルダでも素材を読めることを確かめる（-SkipCheck で省く）
 #   4. NSIS でインストーラーにする
 # 場所はすべて引数か環境変数で変えられる。PC ごとの設定は make-installer.local.bat に書く（git の対象外）。
+# GitHub Actions（.github/workflows/windows-installer.yml）も、同じこのスクリプトでインストーラーを作る。
 param(
     [string]$CraftRoot = $(if ($env:KDENLIVE_CRAFT_ROOT) { $env:KDENLIVE_CRAFT_ROOT } else { 'C:\CraftRoot' }),
     # 再配布できる OpenJDK 25 以降（Eclipse Temurin など）。空なら、Gradle が入れた Temurin と標準の場所から探す
     [string]$JdkHome = $env:KDENLIVE_INSTALLER_JDK,
-    # mcp-debugbridge-relay.jar と mcp-debugbridge-relay-impl.jar のあるフォルダ
-    [string]$RelayDir = $(if ($env:KDENLIVE_INSTALLER_RELAY) { $env:KDENLIVE_INSTALLER_RELAY } else { Join-Path $env:USERPROFILE '.mcp-debugbridge\relay' }),
+    # mcp-debugbridge-relay.jar と mcp-debugbridge-relay-impl.jar のあるフォルダ。
+    # 空なら、リポジトリ同梱の packaging\windows\relay を使う（無ければ ~/.mcp-debugbridge\relay）
+    [string]$RelayDir = $env:KDENLIVE_INSTALLER_RELAY,
     # whisper.cpp（Vulkan）の実行ファイルのフォルダ。無ければ、文字起こしの道具なしで作る
     [string]$WhisperDir = $env:KDENLIVE_INSTALLER_WHISPER,
+    # whisper.cpp のバージョン表示（同梱物の一覧に書く。例 v1.9.3）
+    [string]$WhisperVersion = $env:KDENLIVE_INSTALLER_WHISPER_VERSION,
     # できたインストーラーの置き場所（/build*/ は git の対象外）
     [string]$OutputDir = '',
     # 使うパッケージ（.7z）を直接指定する。指定するとビルドしない
     [string]$Package = '',
+    # Craft へ渡す --options（; 区切り。CI で srcDir やパッケージ形式を指定する）
+    [string]$CraftOptions = $env:KDENLIVE_INSTALLER_CRAFT_OPTIONS,
+    # Craft のパッケージ（.7z）の置き場所が tmp 以外の時（CI の packageDestinationDir）
+    [string]$PackageDir = $env:KDENLIVE_INSTALLER_PACKAGE_DIR,
+    # リリースのタグ（例 v26.08.3-ai1）。指定すると、インストーラーの名前と表示に使う
+    [string]$ReleaseTag = $env:KDENLIVE_INSTALLER_TAG,
+    # Craft のキャッシュのパッケージを使わない（CI で、このチェックアウトから作ることを保証する）
+    [switch]$NoCache,
+    # whisper.cpp が無い時に、警告ではなく失敗にする（配る物では道具の欠けを見逃さない）
+    [switch]$RequireWhisper,
+    # 作業ツリーに未コミットの変更がある時に失敗にする（配る物のソースを特定できるようにする）
+    [switch]$RequireClean,
     [switch]$SkipBuild,
     [switch]$SkipCheck
 )
@@ -29,8 +45,35 @@ $payload = Join-Path $PSScriptRoot 'payload'
 if (-not $OutputDir) { $OutputDir = Join-Path $repo 'build-installer' }
 $work = Join-Path $OutputDir 'work'
 $stage = Join-Path $work 'stage'
-$sevenZip = Join-Path $CraftRoot 'dev-utils\bin\7za.exe'
-$makensis = Join-Path $CraftRoot 'dev-utils\nsis\makensis.exe'
+
+# 中継サーバーの jar は、指定が無ければリポジトリ同梱の物を使う。手元でも CI でも同じ物が入る
+if (-not $RelayDir) {
+    $vendored = Join-Path $PSScriptRoot 'relay'
+    if (Test-Path -LiteralPath (Join-Path $vendored 'mcp-debugbridge-relay-impl.jar')) {
+        $RelayDir = $vendored
+    } else {
+        $RelayDir = Join-Path $env:USERPROFILE '.mcp-debugbridge\relay'
+    }
+}
+
+# 7-Zip と NSIS は Craft の dev-utils にあるのが通常。無い環境（CI など）では標準の場所も探す
+function Find-Tool([string[]]$candidates, [string]$what) {
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+    throw "$what がありません: $($candidates -join ' / ')"
+}
+$sevenZip = Find-Tool @(
+    (Join-Path $CraftRoot 'dev-utils\bin\7za.exe'),
+    (Join-Path $CraftRoot 'bin\7za.exe'),
+    "$env:ProgramFiles\7-Zip\7z.exe"
+) '7-Zip'
+$makensis = Find-Tool @(
+    (Join-Path $CraftRoot 'dev-utils\nsis\makensis.exe'),
+    (Join-Path $CraftRoot 'bin\makensis.exe'),
+    "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+    "$env:ProgramFiles\NSIS\makensis.exe"
+) 'NSIS'
 
 function Write-Step([string]$text) { Write-Host ''; Write-Host "== $text" -ForegroundColor Cyan }
 
@@ -75,17 +118,29 @@ function Invoke-CraftBuild {
     }
     Invoke-Tool 'FFmpeg の用意' 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
         (Join-Path $PSScriptRoot 'build-ffmpeg.ps1'), '-CraftRoot', $CraftRoot)
-    foreach ($arguments in '--configure --make --install --qmerge kdenlive', '--package kdenlive') {
+    # CI では srcDir（このチェックアウト）やパッケージ形式（7z）を --options で渡す
+    $options = ''
+    if ($CraftOptions) {
+        $options = ' ' + (($CraftOptions -split ';' | Where-Object { $_.Trim() }) |
+            ForEach-Object { "--options '$($_.Trim() -replace "'", "''")'" }) -join ' '
+    }
+    $noCache = if ($NoCache) { ' --no-cache' } else { '' }
+    foreach ($arguments in "--configure --make --install --qmerge$noCache$options kdenlive", "--package$options kdenlive") {
         Write-Host "craft $arguments"
         Invoke-InCraft "craft $arguments" "craft $arguments"
     }
 }
 
 function Find-Package([datetime]$since) {
-    $found = Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'tmp') -Filter 'kdenlive-*.7z' |
+    $roots = @((Join-Path $CraftRoot 'tmp'), $PackageDir) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
+    $found = foreach ($root in $roots) {
+        Get-ChildItem -LiteralPath $root -Filter 'kdenlive-*.7z' -Recurse -File -ErrorAction SilentlyContinue
+    }
+    $found = $found |
         Where-Object { $_.Name -notmatch '-(dbg|logs)\.7z$' -and $_.LastWriteTime -ge $since } |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $found) { throw "Craft のパッケージ（kdenlive-*.7z）が $(Join-Path $CraftRoot 'tmp') にできていません" }
+    if (-not $found) { throw "Craft のパッケージ（kdenlive-*.7z）が $($roots -join ' / ') にできていません" }
+    Write-Host "Craft のパッケージ: $($found.FullName)"
     return $found.FullName
 }
 
@@ -120,10 +175,18 @@ function Add-MissingDlls {
 
 # 再配布できない部品（nonfree）が入った FFmpeg を配らない
 function Assert-Redistributable {
-    $text = (& (Join-Path $stage 'bin\ffmpeg.exe') -hide_banner -L) -join "`n"
+    $ffmpeg = Join-Path $stage 'bin\ffmpeg.exe'
+    $text = (& $ffmpeg -hide_banner -L) -join "`n"
     if ($LASTEXITCODE -ne 0 -or $text -notmatch 'GNU General Public License' -or $text -match 'nonfree') {
         throw 'パッケージの FFmpeg が、再配布できない設定です。-SkipBuild を付けずに実行してください（FFmpeg から作り直します）'
     }
+    # ライセンスの文面だけでなく、実際の configure でも nonfree が無いことを確かめる。
+    # configure は同梱物の一覧（THIRD-PARTY.txt）に記録する
+    $buildconf = (& $ffmpeg -hide_banner -buildconf) -join ' '
+    if ($LASTEXITCODE -ne 0 -or $buildconf -match '--enable-nonfree') {
+        throw 'パッケージの FFmpeg が --enable-nonfree で作られています。-SkipBuild を付けずに実行してください（FFmpeg から作り直します）'
+    }
+    $script:FfmpegConfigure = ($buildconf -replace '\s+', ' ').Trim()
 }
 
 function Find-Jdk {
@@ -134,8 +197,12 @@ function Find-Jdk {
         if (-not $found) { throw 'Java 25 以降の Eclipse Temurin が見つかりません。https://adoptium.net/ から入れるか、KDENLIVE_INSTALLER_JDK で場所を指定してください' }
     }
     Assert-Exists (Join-Path $found 'bin\jlink.exe') 'JDK'
-    # Oracle JDK は OpenJDK と配布の条件が違うので、同梱に使わない
-    if ([IO.File]::ReadAllText((Join-Path $found 'release')) -match 'IMPLEMENTOR="Oracle') { throw "Oracle の JDK は同梱に使いません。Eclipse Temurin を指定してください: $found" }
+    # 同梱するのは Eclipse Temurin だけにする。ほかの JDK は配布の条件が違うことがある
+    $release = [IO.File]::ReadAllText((Join-Path $found 'release'))
+    if ($release -notmatch 'IMPLEMENTOR="(Eclipse Adoptium|Temurin)') {
+        throw "同梱に使う JDK は Eclipse Temurin だけです。KDENLIVE_INSTALLER_JDK で Temurin を指定してください: $found"
+    }
+    if ($release -match 'JAVA_VERSION="([^"]+)"') { $script:JdkVersion = $Matches[1] }
     return $found
 }
 
@@ -148,6 +215,7 @@ function Find-VcRedist {
     }
     $newest = $folders | Sort-Object { [version]$_.Parent.Parent.Name } | Select-Object -Last 1
     if (-not $newest) { throw 'Visual Studio の再配布用の DLL（VC\Redist\MSVC）が見つかりません' }
+    $script:VcRedistVersion = $newest.Parent.Parent.Name
     return $newest.Parent.FullName
 }
 
@@ -159,7 +227,20 @@ function Add-Licenses {
     $json = Join-Path $work 'sources.json'
     [IO.File]::WriteAllLines($list, [string[]](Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object { $_.FullName.Substring($stage.Length + 1) } |
                 Where-Object { $_ -notlike 'mcp\*' }))
-    Invoke-InCraft '同梱物の一覧' "python '$(Join-Path $PSScriptRoot 'craft-sources.py')' '$CraftRoot' '$list' '$json'"
+    $unmappedFile = Join-Path $work 'unmapped.txt'
+    Invoke-InCraft '同梱物の一覧' "python '$(Join-Path $PSScriptRoot 'craft-sources.py')' '$CraftRoot' '$list' '$json' '$unmappedFile'"
+    # どのパッケージの物か分からない exe/dll は、ライセンス文もソースの入手先も無いまま配ることになる
+    $unmapped = @([IO.File]::ReadAllLines($unmappedFile) | Where-Object { $_.Trim() })
+    if ($unmapped.Count -gt 0) {
+        throw "Craft のパッケージに対応付けできない exe/dll があります。ライセンス文とソースの入手先を用意してから配ってください:`n$($unmapped -join "`n")"
+    }
+    # mcp フォルダの中身は手書きの一覧（THIRD-PARTY.txt）で覆われている物だけにする
+    $knownMcp = @('README.txt', 'setup-claude.ps1', 'voicevox-characters.md',
+        'mcp-debugbridge-relay.jar', 'mcp-debugbridge-relay-impl.jar', 'jre', 'whisper')
+    $unknownMcp = @(Get-ChildItem -LiteralPath (Join-Path $stage 'mcp') | Where-Object { $knownMcp -notcontains $_.Name })
+    if ($unknownMcp.Count -gt 0) {
+        throw "mcp フォルダに、同梱物の一覧に無い物があります: $($unknownMcp.Name -join ', ')"
+    }
     $packages = [IO.File]::ReadAllText($json) | ConvertFrom-Json
 
     $collected = Join-Path $PSScriptRoot 'licenses'
@@ -185,14 +266,28 @@ function Add-Licenses {
 
     $blueprints = & git -C (Join-Path $CraftRoot 'etc\blueprints\locations\craft-blueprints-kde') rev-parse HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Craft の blueprint のコミットを読めません' }
-    $text = [IO.File]::ReadAllText((Join-Path $payload 'THIRD-PARTY.txt')).Replace('@BLUEPRINTS@', $blueprints).Replace('@PACKAGES@', ($lines -join "`r`n"))
+    $text = [IO.File]::ReadAllText((Join-Path $payload 'THIRD-PARTY.txt'))
+    # whisper を入れていない時は、その行を一覧から外す（入っていない物を書かない）
+    if (-not (Test-Path -LiteralPath (Join-Path $stage 'mcp\whisper'))) {
+        $text = (($text -split "`r?`n") | Where-Object { $_ -notmatch 'whisper\.cpp|ggml-org/whisper|Visual C\+\+.*の実行時ライブラリ|Visual Studio の再配布' }) -join "`r`n"
+    }
+    $text = $text.Replace('@BLUEPRINTS@', $blueprints).Replace('@PACKAGES@', ($lines -join "`r`n")).
+        Replace('@VERSION@', $script:DisplayVersion).Replace('@DATE@', (Get-Date -Format 'yyyy-MM-dd')).
+        Replace('@WHISPER_VERSION@', $(if ($WhisperVersion) { " $WhisperVersion" } else { '' })).
+        Replace('@JDK_VERSION@', $(if ($script:JdkVersion) { " $($script:JdkVersion)" } else { '' })).
+        Replace('@VCREDIST_VERSION@', $(if ($script:VcRedistVersion) { " $($script:VcRedistVersion)" } else { '' })).
+        Replace('@FFMPEG_CONFIGURE@', $script:FfmpegConfigure)
     [IO.File]::WriteAllText((Join-Path $dest 'THIRD-PARTY.txt'), $text, (New-Object Text.UTF8Encoding($true)))
 
-    # 作った時のソースそのもの（コミットしていない変更を含む）を同梱し、入手先が無くなっても渡せるようにする
+    # 作った時のソースそのもの（コミットしていない変更を含む）を同梱し、入手先が無くなっても渡せるようにする。
+    # 中継サーバーの jar は実行ファイルそのものなので、ソースには入れない（mcp フォルダに同じ物がある）
     $source = Join-Path $stage 'source'
     [void](New-Item -ItemType Directory -Path $source)
     $sourceList = Join-Path $work 'source-files.txt'
-    $files = & git -C $repo -c core.quotepath=off ls-files -co --exclude-standard | Where-Object { Test-Path -LiteralPath (Join-Path $repo $_) }
+    # 配る物（-RequireClean）では追跡ファイルだけにする。未追跡の私的ファイルを混ぜない
+    $lsFiles = if ($RequireClean) { @('ls-files') } else { @('ls-files', '-co', '--exclude-standard') }
+    $files = & git -C $repo -c core.quotepath=off @lsFiles |
+        Where-Object { $_ -notlike 'packaging/windows/relay/*.jar' -and (Test-Path -LiteralPath (Join-Path $repo $_)) }
     [IO.File]::WriteAllLines($sourceList, [string[]]$files, (New-Object Text.UTF8Encoding($false)))
     Push-Location $repo
     try { Invoke-Tool 'ソースの圧縮' $sevenZip @('a', '-tzip', '-mx=7', '-scsUTF-8', '-bso0', '-bsp0', (Join-Path $source 'kdenlive-mcp-source.zip'), "@$sourceList") } finally { Pop-Location }
@@ -201,6 +296,20 @@ function Add-Licenses {
 function Add-McpFiles([string]$mcp) {
     [void](New-Item -ItemType Directory -Force -Path $mcp)
     Copy-Item -Path (Join-Path $payload 'README.txt'), (Join-Path $payload 'setup-claude.ps1'), (Join-Path $payload 'voicevox-characters.md') -Destination $mcp
+
+    # 同梱の jar は SHA256SUMS.txt と照らし合わせる。違う物が混ざったまま配らない
+    $sums = Join-Path $RelayDir 'SHA256SUMS.txt'
+    if (Test-Path -LiteralPath $sums) {
+        foreach ($line in [IO.File]::ReadAllLines($sums)) {
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                $jar = Join-Path $RelayDir $Matches[2].Trim()
+                Assert-Exists $jar '中継サーバー'
+                $hash = (Get-FileHash -LiteralPath $jar -Algorithm SHA256).Hash
+                if ($hash -ne $Matches[1]) { throw "中継サーバーの jar が SHA256SUMS.txt と違います: $jar" }
+            }
+        }
+        Write-Host '中継サーバーの jar のハッシュを確かめました'
+    }
 
     $jars = foreach ($name in 'mcp-debugbridge-relay.jar', 'mcp-debugbridge-relay-impl.jar') {
         $jar = Join-Path $RelayDir $name
@@ -220,6 +329,8 @@ function Add-McpFiles([string]$mcp) {
     }
     Invoke-Tool 'jlink' (Join-Path $jdk 'bin\jlink.exe') @('--add-modules', (($modules | Select-Object -Unique) -join ','),
         '--strip-debug', '--no-header-files', '--no-man-pages', '--compress', 'zip-6', '--output', (Join-Path $mcp 'jre'))
+    # Java のライセンスの文（legal フォルダ）が入っていない JRE は配らない
+    Assert-Exists (Join-Path $mcp 'jre\legal') '同梱 JRE のライセンスの文（jre\legal）'
 
     if ($WhisperDir -and (Test-Path -LiteralPath (Join-Path $WhisperDir 'whisper-cli.exe'))) {
         $whisper = Join-Path $mcp 'whisper'
@@ -234,6 +345,8 @@ function Add-McpFiles([string]$mcp) {
             if (-not $dll) { throw "Visual C++ の再配布用の DLL がありません: $name（$redist）" }
             Copy-Item -LiteralPath $dll.FullName -Destination $whisper
         }
+    } elseif ($RequireWhisper) {
+        throw "whisper-cli.exe がありません: $WhisperDir"
     } else {
         Write-Warning "whisper-cli.exe が無いので、文字起こしの道具を入れずに作ります: $WhisperDir"
     }
@@ -356,9 +469,22 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'git でコミットを読めません' }
     $dirty = [bool](& git -C $repo status --porcelain)
     $versionText = $version -join '.'
-    $displayVersion = "$versionText ($($begin.ToString('yyyy-MM-dd HH:mm')), $commit$(if ($dirty) { '+' }))"
-    $setup = Join-Path $OutputDir "Kdenlive-MCP-$versionText-$($begin.ToString('yyyyMMdd-HHmm'))-Setup.exe"
+    if ($ReleaseTag) {
+        # タグとソースのバージョンが違う物は配らない
+        if ($ReleaseTag -notmatch "^v$([regex]::Escape($versionText))-ai\d+$") {
+            throw "タグ $ReleaseTag がソースのバージョン $versionText と合いません（形は v$versionText-ai<番号>）"
+        }
+        $displayVersion = "$($ReleaseTag.Substring(1)) ($($begin.ToString('yyyy-MM-dd HH:mm')), $commit$(if ($dirty) { '+' }))"
+        $setup = Join-Path $OutputDir "Kdenlive-MCP-$($ReleaseTag.Substring(1))-Setup.exe"
+    } else {
+        $displayVersion = "$versionText ($($begin.ToString('yyyy-MM-dd HH:mm')), $commit$(if ($dirty) { '+' }))"
+        $setup = Join-Path $OutputDir "Kdenlive-MCP-$versionText-$($begin.ToString('yyyyMMdd-HHmm'))-Setup.exe"
+    }
+    $script:DisplayVersion = $displayVersion
     Write-Host "Kdenlive (MCP) $displayVersion"
+    if ($dirty -and $RequireClean) {
+        throw "作業ツリーに未コミットの変更があります。配る物はコミット済みのソースから作ってください:`n$(& git -C $repo status --porcelain)"
+    }
     if ($dirty) { Write-Warning 'コミットしていない変更があります。変更を含めて作ります（バージョンの表示に + が付きます）' }
 
     if ($Package) {
@@ -398,10 +524,15 @@ try {
     $sizeKb = [int]((Get-ChildItem -LiteralPath $stage -Recurse -File -Force | Measure-Object Length -Sum).Sum / 1KB)
     $bundle = Join-Path $work 'bundle'
     [void](New-Item -ItemType Directory -Path $bundle)
-    Copy-Item -LiteralPath $sevenZip -Destination $bundle
+    # インストーラーの中では 7za.exe という名前で使う。7z.exe の場合は隣の 7z.dll も要る
+    Copy-Item -LiteralPath $sevenZip -Destination (Join-Path $bundle '7za.exe')
+    $sevenZipDll = Join-Path (Split-Path -Parent $sevenZip) '7z.dll'
+    if ((Split-Path -Leaf $sevenZip) -eq '7z.exe' -and (Test-Path -LiteralPath $sevenZipDll)) {
+        Copy-Item -LiteralPath $sevenZipDll -Destination $bundle
+    }
     Invoke-Tool '圧縮' $sevenZip @('a', '-t7z', '-mx=7', '-bso0', '-bsp0', (Join-Path $bundle 'payload.7z'), (Join-Path $stage '*'))
     Invoke-Tool 'NSIS' $makensis @('/V2', '/INPUTCHARSET', 'UTF8', "/DOUTFILE=$setup", "/DSTAGE=$bundle", "/DSCRIPTS=$payload",
-        "/DICON=$(Join-Path $repo 'data\icons\kdenlive.ico')", "/DDISPLAY_VERSION=$displayVersion",
+        "/DICON=$(Join-Path $repo 'data\icons\kdenlive.ico')", "/DLICENSE=$(Join-Path $payload 'LICENSE.txt')", "/DDISPLAY_VERSION=$displayVersion",
         "/DFILE_VERSION=$(($version | ForEach-Object { [int]$_ }) -join '.').0", "/DINSTALL_KB=$sizeKb", (Join-Path $PSScriptRoot 'installer.nsi'))
     Assert-Exists $setup 'インストーラー'
     Remove-Folder $work

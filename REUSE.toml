@@ -287,3 +287,9 @@ path = ".well-known/funding-manifest-urls"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "Farid Abdelnour"
 SPDX-License-Identifier = "GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL"
+
+[[annotations]]
+path = ["packaging/windows/payload/README.txt", "packaging/windows/payload/LICENSE.txt", "packaging/windows/payload/THIRD-PARTY.txt", "packaging/windows/payload/voicevox-characters.md"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "radishsprouts"
+SPDX-License-Identifier = "GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL"

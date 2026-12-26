@@ -1,4 +1,9 @@
-# Windows のインストーラ（NSIS）を GitHub Actions で作る。
+# Windows のインストーラーを GitHub Actions で作り、Releases に公開する。
+#
+# 手元で make-installer.bat を実行した時と同じインストーラーを作る。つまり
+# packaging/windows/make-installer.ps1 をそのまま回し、中継サーバーの jar
+# （packaging/windows/relay に同梱）・同梱 JRE・whisper.cpp・ライセンスと
+# ソース一式まで入った物にする。Craft の素のパッケージは配らない。
 #
 # 流れは KDE の公式 CI（Craft）と同じ。写した元（2026-12-08 に取得）:
 #   https://invent.kde.org/sysadmin/craft-ci/-/raw/master/gitlab-templates/blocks/windows-base.yml
@@ -6,20 +11,19 @@
 #   https://invent.kde.org/sysadmin/craft-ci/-/raw/master/qt6/CraftConfig.ini （[windows-mingw_64-gcc] 節。設定は .github/craftmaster/CraftConfig.ini）
 #
 # 起動:
-#   - タグ v*-ai*（例 v26.08.3-ai1）の push: インストーラを作り、GitHub Releases の「下書き」に置く
-#     （公開は手で行う。このワークフローは公開しない）
-#   - 手動（workflow_dispatch）: インストーラを作り、Actions の成果物（3日間）に置く。リリースは作らない
+#   - タグ v*-ai*（例 v26.08.3-ai1）の push: インストーラーを作り、GitHub Releases に公開する
+#   - 手動（workflow_dispatch）: インストーラーを作り、Actions の成果物（3日間）に置く。
+#     release_tag を指定した時だけ、そのタグで Releases にも公開する
 #
-# 2つのジョブに分ける（1ジョブの上限 6 時間に備える）:
-#   - deps: Craft の準備と、依存のインストール（キャッシュから落とす。無い物はソースからビルドする）。
+# ジョブ:
+#   - deps: Craft の準備と依存のインストール。FFmpeg は再配布できる設定で作り直し、
 #           結果の C:\CR を actions/cache（10GB まで）に置く
-#   - build: キャッシュを戻し、kdenlive のビルドと NSIS のパッケージ。タグの時は下書きへ上げる
-#   build も --install-deps を実行するので、キャッシュが戻らなくても（枠を超えた時など）結果は正しい
-#   （その分、時間が増える）。
+#   - whisper: whisper.cpp（Vulkan）をソースからビルドする（deps と並行）
+#   - build: キャッシュを戻し、make-installer.ps1 でインストーラーを作る。
+#           起動確認（AI の窓口が答えること、日本語のフォルダで素材を読めること）まで通す
+#   build も --install-deps を実行するので、キャッシュが戻らなくても結果は正しい（その分、時間が増える）。
 #
-# 署名はしない（SmartScreen の警告が出る。リリースの説明の雛形に書いてある）。
-# 再配布できない設定（nonfree）の FFmpeg が入った時は、上げる前に止める。Craft のキャッシュの FFmpeg は
-# nonfree 付きなので、配るインストーラは今のところ手元の make-installer.bat で作る。
+# 署名はしない（SmartScreen の警告が出る。リリースの説明に書いてある）。
 name: windows-installer
 
 on:
@@ -27,6 +31,11 @@ on:
     tags:
       - 'v*-ai*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '公開するリリースのタグ（例 v26.08.3-ai1）。空なら成果物だけ作る'
+        required: false
+        type: string
 
 concurrency:
   group: windows-installer-${{ github.ref }}
@@ -37,7 +46,10 @@ permissions:
 
 env:
   # Craft のキャッシュのバージョンを変えた時などに、actions/cache を作り直すための印
-  CRAFT_CACHE_EPOCH: v1
+  CRAFT_CACHE_EPOCH: v2
+  # 同梱する whisper.cpp のバージョン（手元のビルドと揃える）
+  WHISPER_VERSION: v1.9.3
+  VULKAN_SDK_VERSION: 1.3.296.0
 
 jobs:
   deps:
@@ -62,7 +74,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\CR
-          key: craft-root-${{ env.CRAFT_CACHE_EPOCH }}-${{ hashFiles('.github/craftmaster/CraftConfig.ini', '.github/craftmaster/craft-common.ps1') }}
+          key: craft-root-${{ env.CRAFT_CACHE_EPOCH }}-${{ hashFiles('.github/craftmaster/CraftConfig.ini', '.github/craftmaster/craft-common.ps1', 'packaging/windows/build-ffmpeg.ps1') }}
 
       - name: Craft を準備する（CraftMaster）
         shell: pwsh
@@ -82,6 +94,18 @@ jobs:
           . .github/craftmaster/craft-common.ps1
           Run-CraftMaster -c --install-deps --options "[CodeSigning]Enabled=False" kdenlive
           Run-CraftMaster -c -i --update nsis
+          # インストーラーの作成に 7za.exe が要る。無ければ入れる
+          if (-not (Test-Path 'C:\CR\windows-mingw_64-gcc\dev-utils\bin\7za.exe')) {
+            Run-CraftMaster -c -i --update 7zip
+          }
+
+      - name: FFmpeg を再配布できる設定で作り直す（キャッシュに残す）
+        shell: pwsh
+        run: |
+          # Craft の配布キャッシュの FFmpeg は --enable-nonfree 付きで再配布できない。
+          # ここで作り直しておくと、actions/cache に入って build ジョブでもそのまま使える
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-ffmpeg.ps1 -CraftRoot 'C:\CR\windows-mingw_64-gcc'
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg の作り直しに失敗' }
 
       - name: ディスクの空きを記録する（終了時）
         if: always()
@@ -100,12 +124,58 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  whisper:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: whisper.cpp のビルド結果のキャッシュを戻す
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: whisper-out
+          key: whisper-${{ env.WHISPER_VERSION }}-vulkan-${{ env.VULKAN_SDK_VERSION }}-native-off
+
+      - name: Vulkan SDK を入れる
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'VulkanSDK-Installer.exe'
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/VulkanSDK-$env:VULKAN_SDK_VERSION-Installer.exe" -OutFile $installer
+          $process = Start-Process $installer -ArgumentList '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Vulkan SDK のインストールに失敗（終了コード $($process.ExitCode)）" }
+          "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_SDK_VERSION" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: whisper.cpp（Vulkan）をビルドする
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch $env:WHISPER_VERSION https://github.com/ggml-org/whisper.cpp.git whisper-src
+          if ($LASTEXITCODE -ne 0) { throw 'whisper.cpp の clone に失敗' }
+          # GGML_NATIVE=OFF: ビルドした PC の CPU 専用の命令を使わない（配る物なので互換性優先）
+          cmake -S whisper-src -B whisper-src\build -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw 'whisper.cpp の configure に失敗' }
+          cmake --build whisper-src\build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'whisper.cpp のビルドに失敗' }
+          New-Item -ItemType Directory -Force whisper-out | Out-Null
+          foreach ($name in 'whisper-cli.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-vulkan.dll') {
+            Copy-Item "whisper-src\build\bin\Release\$name" whisper-out
+          }
+          Get-ChildItem whisper-out | Format-Table Name, Length
+
+      - name: whisper.cpp を成果物に上げる
+        uses: actions/upload-artifact@v4
+        with:
+          name: whisper-vulkan
+          path: whisper-out
+          retention-days: 3
+          if-no-files-found: error
+
   build:
-    needs: deps
+    needs: [deps, whisper]
     runs-on: windows-2022
     timeout-minutes: 350
     permissions:
-      contents: write   # タグの時、Releases の下書きを作る
+      contents: write   # Releases に公開する
     steps:
       - uses: actions/checkout@v4
         with:
@@ -114,6 +184,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      # 中継サーバーの同梱 JRE を jlink で作る。配布条件のはっきりした Temurin を使う
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
 
       - name: ディスクの空きを記録する（開始時）
         shell: pwsh
@@ -125,7 +201,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:\CR
-          key: craft-root-${{ env.CRAFT_CACHE_EPOCH }}-${{ hashFiles('.github/craftmaster/CraftConfig.ini', '.github/craftmaster/craft-common.ps1') }}
+          key: craft-root-${{ env.CRAFT_CACHE_EPOCH }}-${{ hashFiles('.github/craftmaster/CraftConfig.ini', '.github/craftmaster/craft-common.ps1', 'packaging/windows/build-ffmpeg.ps1') }}
 
       - name: Craft を準備する（CraftMaster）
         shell: pwsh
@@ -139,38 +215,64 @@ jobs:
           # キャッシュが戻っていれば何もせず、無ければここでインストールする
           Run-CraftMaster -c --install-deps --options "[CodeSigning]Enabled=False" kdenlive
           Run-CraftMaster -c -i --update nsis
-
-      - name: kdenlive をビルドする（このチェックアウトを srcDir にする）
-        shell: pwsh
-        run: |
-          . .github/craftmaster/craft-common.ps1
-          $src = Get-SrcDir
-          Write-Host "srcDir = $src"
-          Run-CraftMaster -c --no-cache --options "kdenlive.srcDir=$src" kdenlive
-
-      - name: インストーラ（NSIS）を作る
-        shell: pwsh
-        run: |
-          . .github/craftmaster/craft-common.ps1
-          $src = Get-SrcDir
-          Show-Disk 'パッケージ作成の前'
-          Run-CraftMaster -c --package --options "kdenlive.srcDir=$src" --options "[CodeSigning]Enabled=False" kdenlive
+          if (-not (Test-Path 'C:\CR\windows-mingw_64-gcc\dev-utils\bin\7za.exe')) {
+            Run-CraftMaster -c -i --update 7zip
+          }
+          # Craft のパッケージ（.7z）の置き場所を make-installer.ps1 へ渡す
           $packageDir = (Run-CraftMaster -c -q --get "packageDestinationDir()" virtual/base | Select-Object -Last 1).ToString().Trim()
           Write-Host "packageDestinationDir = $packageDir"
-          $out = Join-Path $env:GITHUB_WORKSPACE 'kde-ci-packages'
-          New-Item -ItemType Directory -Force $out | Out-Null
-          Get-ChildItem -Path $packageDir -Recurse -Include *.exe, *.sha256 | Copy-Item -Destination $out
-          Get-ChildItem $out | Format-Table Name, Length
-          if (-not (Get-ChildItem $out -Filter *.exe)) { throw 'インストーラ（.exe）が見つからない' }
-          Get-ChildItem $out -Filter *.sha256 | ForEach-Object { Get-Content $_.FullName }
+          "KDENLIVE_INSTALLER_PACKAGE_DIR=$packageDir" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: FFmpeg が再配布できる設定か確かめる
+      - name: whisper.cpp を受け取る
+        uses: actions/download-artifact@v4
+        with:
+          name: whisper-vulkan
+          path: ${{ runner.temp }}/whisper
+
+      - name: リリースのタグを決める
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          $tag = ''
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $tag = $env:GITHUB_REF_NAME }
+          elseif ($env:INPUT_TAG) { $tag = $env:INPUT_TAG.Trim() }
+          if ($tag -and $tag -notmatch '^v\d+\.\d+\.\d+-ai\d+$') { throw "タグの形が違う: $tag（v<版>-ai<番号>）" }
+          Write-Host "release tag: $(if ($tag) { $tag } else { '(なし。成果物だけ作る)' })"
+          "RELEASE_TAG=$tag" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: インストーラーを作る（make-installer.ps1。起動確認まで）
+        shell: pwsh
+        env:
+          KDENLIVE_INSTALLER_TAG: ${{ env.RELEASE_TAG }}
+          KDENLIVE_INSTALLER_WHISPER_VERSION: ${{ env.WHISPER_VERSION }}
+        run: |
+          . .github/craftmaster/craft-common.ps1
+          Show-Disk 'インストーラー作成の前'
+          $src = Get-SrcDir
+          $env:KDENLIVE_INSTALLER_CRAFT_OPTIONS = "kdenlive.srcDir=$src;[Packager]PackageType=SevenZipPackager;[CodeSigning]Enabled=False"
+          # 作業ツリーを汚さないよう、出力はワークスペースの外に置く（ソース zip と dirty 判定のため）
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\windows\make-installer.ps1 `
+            -CraftRoot 'C:\CR\windows-mingw_64-gcc' `
+            -JdkHome $env:JAVA_HOME `
+            -WhisperDir (Join-Path $env:RUNNER_TEMP 'whisper') `
+            -OutputDir (Join-Path $env:RUNNER_TEMP 'installer-out') `
+            -NoCache -RequireWhisper -RequireClean
+          if ($LASTEXITCODE -ne 0) { throw 'make-installer.ps1 に失敗' }
+
+      - name: インストーラーとハッシュを集める
         shell: pwsh
         run: |
-          $bin = 'C:\CR\windows-mingw_64-gcc\bin'
-          $env:PATH = "$bin;$env:PATH"
-          $license = (& "$bin\ffmpeg.exe" -hide_banner -L) -join "`n"
-          if ($LASTEXITCODE -ne 0 -or $license -match 'nonfree') { throw 'FFmpeg が再配布できない設定です' }
+          $out = Join-Path $env:RUNNER_TEMP 'installer-out'
+          $assets = Join-Path $env:RUNNER_TEMP 'release-assets'
+          New-Item -ItemType Directory -Force $assets | Out-Null
+          $setup = Get-ChildItem $out -Filter 'Kdenlive-MCP-*-Setup.exe' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $setup) { throw 'インストーラー（.exe）が見つからない' }
+          Copy-Item $setup.FullName $assets
+          $hash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($setup.Name)" | Out-File (Join-Path $assets "$($setup.Name).sha256") -Encoding ascii
+          Get-ChildItem $assets | Format-Table Name, Length
+          Write-Host "SHA256: $hash"
 
       - name: ディスクの空きを記録する（終了時）
         if: always()
@@ -179,37 +281,42 @@ jobs:
           . .github/craftmaster/craft-common.ps1
           Show-Disk '終了時'
 
-      - name: 成果物に上げる（手動の実行だけ）
-        if: github.ref_type != 'tag'
+      - name: 成果物に上げる
         uses: actions/upload-artifact@v4
         with:
           name: kdenlive-windows-installer
-          path: kde-ci-packages
+          path: ${{ runner.temp }}/release-assets
           retention-days: 3
+          if-no-files-found: error
 
-      - name: Releases の下書きに置く（タグの時だけ。公開はしない）
-        if: github.ref_type == 'tag'
+      - name: Releases に公開する（タグがある時だけ）
+        if: env.RELEASE_TAG != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
-          if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)-ai.*$') { throw "タグの形が違う: $env:TAG" }
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)-ai\d+$') { throw "タグの形が違う: $tag" }
           $kdenliveVersion = $Matches[1]
           $notes = (Get-Content .github/release-notes-template.md -Raw -Encoding utf8) `
-              -replace '\{\{TAG\}\}', $env:TAG `
+              -replace '\{\{ASSET_TAG\}\}', $tag.Substring(1) `
+              -replace '\{\{TAG\}\}', $tag `
               -replace '\{\{KDENLIVE_VERSION\}\}', $kdenliveVersion
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           Set-Content -Path $notesFile -Value $notes -Encoding utf8
-          $files = Get-ChildItem kde-ci-packages | ForEach-Object { $_.FullName }
-          gh release view $env:TAG 2>$null
+          $files = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'release-assets') | ForEach-Object { $_.FullName }
+          gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            # 再実行: 既にある（下書きの）リリースへ上書きで上げる
-            gh release upload $env:TAG @files --clobber
+            # 再実行: 既にあるリリースの資産と説明を差し替え、公開状態にする
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload に失敗' }
+            gh release edit $tag --draft=false --notes-file $notesFile
           } else {
-            gh release create $env:TAG @files --draft --title "Kdenlive $kdenliveVersion（AI 操作用の窓口つき） $env:TAG" --notes-file $notesFile
+            gh release create $tag @files --target $env:GITHUB_SHA `
+              --title "Kdenlive $kdenliveVersion（AI 操作用の窓口つき） $tag" --notes-file $notesFile
           }
           if ($LASTEXITCODE -ne 0) { throw 'gh release に失敗' }
+          gh release view $tag --json url,isDraft --jq '"\(.url) draft=\(.isDraft)"'
 
       - name: Craft のログを上げる（失敗した時）
         if: failure()

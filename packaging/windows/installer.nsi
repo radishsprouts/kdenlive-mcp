@@ -1,7 +1,7 @@
 ; SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 ;
 ; Kdenlive（MCP 対応版）のインストーラー。make-installer.ps1 が次の値を渡して呼ぶ:
-;   OUTFILE, STAGE（payload.7z と 7za.exe のあるフォルダ）, SCRIPTS（payload フォルダ）, ICON,
+;   OUTFILE, STAGE（payload.7z と 7za.exe のあるフォルダ）, SCRIPTS（payload フォルダ）, ICON, LICENSE,
 ;   DISPLAY_VERSION, FILE_VERSION（a.b.c.d）, INSTALL_KB
 ; 更新は、新しいインストーラーを同じ場所へ実行するだけで済む（前回の場所を引き継ぎ、ファイルを丸ごと入れ替える）。
 
@@ -38,7 +38,7 @@ VIAddVersionKey /LANG=0 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=0 "FileDescription" "${APP_NAME} Setup"
 VIAddVersionKey /LANG=0 "FileVersion" "${FILE_VERSION}"
 VIAddVersionKey /LANG=0 "ProductVersion" "${DISPLAY_VERSION}"
-VIAddVersionKey /LANG=0 "LegalCopyright" "Kdenlive"
+VIAddVersionKey /LANG=0 "LegalCopyright" "Kdenlive contributors and others. Unofficial modified build, GPL-3.0."
 
 Var Updating
 
@@ -47,6 +47,7 @@ Var Updating
 !define MUI_ABORTWARNING
 
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "${LICENSE}"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN
@@ -153,6 +154,10 @@ Section "Install"
   ; 先に別のフォルダへ全部展開する。途中で失敗しても、前のバージョンは動くまま残る
   SetOutPath "$PLUGINSDIR"
   File "${STAGE}\7za.exe"
+  ; 7z.exe を 7za.exe の名前で入れた場合は、隣の 7z.dll も要る
+  !if /FileExists "${STAGE}\7z.dll"
+    File "${STAGE}\7z.dll"
+  !endif
   File "${STAGE}\payload.7z"
   File "${SCRIPTS}\replace-files.ps1"
   RMDir /r "$INSTDIR\_new"
@@ -186,6 +191,9 @@ Section "Install"
   WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${DISPLAY_VERSION}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "radishsprouts (unofficial modified build)"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://github.com/radishsprouts/kdenlive-mcp"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "HelpLink" "https://github.com/radishsprouts/kdenlive-mcp/issues"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\bin\kdenlive.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

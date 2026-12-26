@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 """配布物に入ったファイルを、入れた Craft のパッケージと、そのソースの入手先に対応づける。
 
-Craft の環境の python で動かす: python craft-sources.py <CraftRoot> <ファイルの相対パスの一覧> <出力 JSON>
+Craft の環境の python で動かす:
+  python craft-sources.py <CraftRoot> <ファイルの相対パスの一覧> <出力 JSON> [対応付けできなかった exe/dll の出力]
 出力: [{"package", "version", "url", "webpage", "description"}]
+対応付けできなかった exe/dll は、ライセンス文もソースの入手先も無いまま配ることになるので、
+一覧を出して呼び出し側で止める。
 """
 import json
 import re
@@ -35,12 +38,15 @@ for package, version, name in db.execute(
     by_name.setdefault(norm(name).rsplit("\\", 1)[-1], (package, version))
 
 used = set()
+unmapped = []
 for line in list_file.read_text(encoding="utf-8-sig").splitlines():
     name = norm(line)
     # Qt などのプラグインはパッケージにする時に場所が変わるので、DLL はファイル名でも探す
     hit = owner.get(name) or (by_name.get(name.rsplit("\\", 1)[-1]) if name.endswith((".dll", ".exe")) else None)
     if hit:
         used.add(hit)
+    elif name.endswith((".dll", ".exe")):
+        unmapped.append(line.strip())
 
 result = []
 for package, version in sorted(used):
@@ -52,3 +58,6 @@ for package, version in sorted(used):
     result.append({"package": package, "version": version, "url": str(url), "webpage": info.webpage or "", "description": info.description or ""})
 out_file.write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
 print(f"{len(result)} packages")
+if len(sys.argv) > 4:
+    Path(sys.argv[4]).write_text("\n".join(sorted(unmapped)), encoding="utf-8")
+    print(f"{len(unmapped)} unmapped exe/dll")
