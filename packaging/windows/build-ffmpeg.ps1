@@ -40,6 +40,7 @@ try {
     $craftEnv = Join-Path $CraftRoot 'craft\craftenv.ps1'
     # ほかで入れた Windows 版の make（scoop など）は MSYS のパスを読めない。その場所を PATH から外し、Craft の msys の make を使わせる
     $script = @"
+`$ErrorActionPreference = 'Stop'
 & '$craftEnv'
 `$env:PATH = ((`$env:PATH -split ';') | Where-Object { `$_ -and (`$_ -like '$CraftRoot*' -or -not (Test-Path (Join-Path `$_ 'make.*'))) }) -join ';'
 craft --install-deps libs/ffmpeg

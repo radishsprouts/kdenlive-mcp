@@ -103,7 +103,22 @@ jobs:
         shell: pwsh
         run: |
           # Craft の配布キャッシュの FFmpeg は --enable-nonfree 付きで再配布できない。
-          # ここで作り直しておくと、actions/cache に入って build ジョブでもそのまま使える
+          # ここで作り直しておくと、actions/cache に入って build ジョブでもそのまま使える。
+          # build-ffmpeg.ps1 は craftenv.ps1 経由で craft を呼ぶが、それは CI の環境では
+          # 失敗して終了コード0で素通りする。CI では依存インストールと同じ CraftMaster 経由で作る
+          . .github/craftmaster/craft-common.ps1
+          $bp = 'C:\CR\windows-mingw_64-gcc\etc\blueprints\locations\craft-blueprints-kde\libs\ffmpeg\ffmpeg.py'
+          $orig = [IO.File]::ReadAllBytes($bp)
+          $text = [Text.Encoding]::UTF8.GetString($orig)
+          $patched = $text -replace '(?m)^\s*"--enable-nonfree",\r?\n', ''
+          if ($patched -eq $text) { throw "blueprint に --enable-nonfree の行がありません: $bp" }
+          try {
+            [IO.File]::WriteAllBytes($bp, [Text.Encoding]::UTF8.GetBytes($patched))
+            Run-CraftMaster -c --no-cache -i --fetch --unpack --configure --make --install --qmerge libs/ffmpeg
+          } finally {
+            [IO.File]::WriteAllBytes($bp, $orig)
+          }
+          # 作り直した物が再配布できる設定か、門で確認する（できていれば何もせず終わる）
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-ffmpeg.ps1 -CraftRoot 'C:\CR\windows-mingw_64-gcc'
           if ($LASTEXITCODE -ne 0) { throw 'FFmpeg の作り直しに失敗' }
 
