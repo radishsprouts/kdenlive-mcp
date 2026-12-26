@@ -44,7 +44,9 @@ try {
 `$env:PATH = ((`$env:PATH -split ';') | Where-Object { `$_ -and (`$_ -like '$CraftRoot*' -or -not (Test-Path (Join-Path `$_ 'make.*'))) }) -join ';'
 craft --install-deps libs/ffmpeg
 if (`$LASTEXITCODE) { exit `$LASTEXITCODE }
-craft --fetch --unpack --configure --make --install --qmerge libs/ffmpeg
+# -i（ignoreInstalled）が無いと、キャッシュから入った状態では作り直しを素通りして nonfree のまま終わる。
+# --no-cache は、作り直しの途中で配布キャッシュの nonfree 版を取り直さないため
+craft --no-cache -i --fetch --unpack --configure --make --install --qmerge libs/ffmpeg
 exit `$LASTEXITCODE
 "@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
@@ -54,6 +56,10 @@ exit `$LASTEXITCODE
     [IO.File]::WriteAllBytes($blueprint, $original)
 }
 if ($code -ne 0) { throw "FFmpeg を作れませんでした（終了コード $code）" }
-if (-not (Test-Redistributable)) { throw '作り直した FFmpeg が、まだ再配布できない設定です' }
+if (-not (Test-Redistributable)) {
+    $exe = Join-Path $CraftRoot 'bin\ffmpeg.exe'
+    if (Test-Path -LiteralPath $exe) { & $exe -hide_banner -buildconf | Out-Host }
+    throw '作り直した FFmpeg が、まだ再配布できない設定です'
+}
 Write-Host 'FFmpeg を作り直しました' -ForegroundColor Green
 exit 0
