@@ -29,6 +29,9 @@ param(
     [string]$PackageDir = $env:KDENLIVE_INSTALLER_PACKAGE_DIR,
     # リリースのタグ（例 v26.08.3-ai1）。指定すると、インストーラーの名前と表示に使う
     [string]$ReleaseTag = $env:KDENLIVE_INSTALLER_TAG,
+    # CraftMaster の場所。指定すると craftenv.ps1 ではなく CraftMaster 経由で craft を呼ぶ
+    # （craftenv.ps1 は CI の環境で失敗する。CI ではこちらを使う）
+    [string]$CraftMasterDir = $env:KDENLIVE_INSTALLER_CRAFTMASTER,
     # Craft のキャッシュのパッケージを使わない（CI で、このチェックアウトから作ることを保証する）
     [switch]$NoCache,
     # whisper.cpp が無い時に、警告ではなく失敗にする（配る物では道具の欠けを見逃さない）
@@ -107,6 +110,15 @@ function Get-SourceVersion {
 
 # Craft の環境（python・git など）でコマンドを動かす。craftenv.ps1 は環境変数を大きく変えるので、別のプロセスにする
 function Invoke-InCraft([string]$what, [string]$command) {
+    if ($CraftMasterDir) {
+        $craftArgs = [regex]::Matches(($command -replace '^craft\s+', ''), "'[^']*'|\S+") |
+            ForEach-Object { $_.Value.Trim("'") }
+        $config = Join-Path $repo '.github\craftmaster\CraftConfig.ini'
+        Invoke-Tool $what 'python' (@((Join-Path $CraftMasterDir 'CraftMaster.py'),
+            '--config', $config, '--variables', "Python=$env:pythonLocation",
+            '--targets', 'windows-mingw_64-gcc', '-c') + $craftArgs)
+        return
+    }
     $craftEnv = Join-Path $CraftRoot 'craft\craftenv.ps1'
     Assert-Exists $craftEnv 'Craft'
     Invoke-Tool $what 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "& '$craftEnv'; $command; exit `$LASTEXITCODE")

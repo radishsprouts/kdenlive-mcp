@@ -279,6 +279,8 @@ jobs:
           Show-Disk 'インストーラー作成の前'
           $src = Get-SrcDir
           $env:KDENLIVE_INSTALLER_CRAFT_OPTIONS = "kdenlive.srcDir=$src;[Packager]PackageType=SevenZipPackager;[CodeSigning]Enabled=False"
+          # craftenv.ps1 は CI の環境で失敗するので、craft は CraftMaster 経由で呼ぶ
+          $env:KDENLIVE_INSTALLER_CRAFTMASTER = 'C:\CM'
           # 作業ツリーを汚さないよう、出力はワークスペースの外に置く（ソース zip と dirty 判定のため）
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\windows\make-installer.ps1 `
             -CraftRoot 'C:\CR\windows-mingw_64-gcc' `
