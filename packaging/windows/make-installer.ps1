@@ -457,6 +457,15 @@ function Test-AndCollectTools([string]$toolsFile) {
             if ((Get-Date) -gt $deadline) {
                 $process.Refresh()
                 $diag = "応答=$($process.Responding) ウィンドウ='$($process.MainWindowTitle)' トークンファイル=$(Test-Path -LiteralPath $tokenFile) 読み込んだDLL=$(@($process.Modules).Count)個"
+                try {
+                    Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;using System.Text;public class WinEnum{[DllImport("user32.dll")]public static extern bool EnumWindows(Func<IntPtr,IntPtr,bool> cb,IntPtr p);[DllImport("user32.dll")]public static extern int GetWindowText(IntPtr h,StringBuilder s,int n);[DllImport("user32.dll")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);[DllImport("user32.dll")]public static extern bool IsWindowVisible(IntPtr h);}'
+                    $titles = New-Object Collections.Generic.List[string]
+                    [void][WinEnum]::EnumWindows({ param($h,$l) $pid2 = 0; [void][WinEnum]::GetWindowThreadProcessId($h,[ref]$pid2); if ($pid2 -eq $process.Id -and [WinEnum]::IsWindowVisible($h)) { $sb = New-Object Text.StringBuilder 512; [void][WinEnum]::GetWindowText($h,$sb,512); $titles.Add($sb.ToString()) }; return $true }, [IntPtr]::Zero)
+                    Write-Host "表示中のウィンドウ: $($titles -join ' | ')"
+                } catch { Write-Host "ウィンドウ列挙に失敗: $_" }
+                Write-Host "stage の中身: $((Get-ChildItem -LiteralPath $stage | ForEach-Object Name) -join ', ')"
+                $shareDir = Join-Path $stage 'share'
+                if (Test-Path -LiteralPath $shareDir) { Write-Host "share の中身: $((Get-ChildItem -LiteralPath $shareDir | ForEach-Object Name) -join ', ')" }
                 throw "作った Kdenlive の AI の窓口が、2 分待っても答えません。$diag $lastError"
             }
             Start-Sleep -Seconds 1
