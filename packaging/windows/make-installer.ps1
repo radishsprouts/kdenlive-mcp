@@ -458,7 +458,7 @@ function Test-AndCollectTools([string]$toolsFile) {
                 $process.Refresh()
                 $diag = "応答=$($process.Responding) ウィンドウ='$($process.MainWindowTitle)' トークンファイル=$(Test-Path -LiteralPath $tokenFile) 読み込んだDLL=$(@($process.Modules).Count)個"
                 try {
-                    Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;using System.Text;public class WinEnum{[DllImport("user32.dll")]public static extern bool EnumWindows(Func<IntPtr,IntPtr,bool> cb,IntPtr p);[DllImport("user32.dll")]public static extern int GetWindowText(IntPtr h,StringBuilder s,int n);[DllImport("user32.dll")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);[DllImport("user32.dll")]public static extern bool IsWindowVisible(IntPtr h);}'
+                    Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;using System.Text;public class WinEnum{public delegate bool Cb(IntPtr h,IntPtr l);[DllImport("user32.dll")]public static extern bool EnumWindows(Cb cb,IntPtr p);[DllImport("user32.dll")]public static extern int GetWindowText(IntPtr h,StringBuilder s,int n);[DllImport("user32.dll")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);[DllImport("user32.dll")]public static extern bool IsWindowVisible(IntPtr h);}'
                     $titles = New-Object Collections.Generic.List[string]
                     [void][WinEnum]::EnumWindows({ param($h,$l) $pid2 = 0; [void][WinEnum]::GetWindowThreadProcessId($h,[ref]$pid2); if ($pid2 -eq $process.Id -and [WinEnum]::IsWindowVisible($h)) { $sb = New-Object Text.StringBuilder 512; [void][WinEnum]::GetWindowText($h,$sb,512); $titles.Add($sb.ToString()) }; return $true }, [IntPtr]::Zero)
                     Write-Host "表示中のウィンドウ: $($titles -join ' | ')"
@@ -563,6 +563,17 @@ try {
             }
         }
         Assert-Exists $target 'パッケージの中身'
+    }
+    # CI の Craft パッケージには share（MLT のプロファイルや Kdenlive のデータ）が入らない。
+    # 無いと起動しても AI の窓口まで進まない。実行時に要る分だけ Craft から補う。
+    if (-not (Test-Path -LiteralPath (Join-Path $stage 'share'))) {
+        $shareSrc = Join-Path $CraftRoot 'share'
+        $skip = @('aclocal','clang','clang-doc','dlfcn-win32','doc','ECM','man','opt-viewer','pkgconfig','scan-build')
+        foreach ($dir in Get-ChildItem -LiteralPath $shareSrc -Directory) {
+            if ($skip -contains $dir.Name) { continue }
+            Copy-Item -LiteralPath $dir.FullName -Destination (Join-Path $stage "share\$($dir.Name)") -Recurse -Force
+            Write-Host "パッケージに無かったデータを足しました: share\$($dir.Name)"
+        }
     }
     Add-MissingDlls
     Assert-Redistributable
