@@ -615,6 +615,8 @@ try {
 } catch {
     Write-Host ''
     Write-Host "インストーラーを作れませんでした: $_" -ForegroundColor Red
+    # CI のログが読めない時でも理由が分かるよう、annotation としても出す
+    if ($env:GITHUB_ACTIONS) { Write-Host "::error::$(("$_" -replace '%','%25' -replace "`r",'%0D' -replace "`n",'%0A'))" }
     Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
     exit 1
 }
