@@ -461,11 +461,13 @@ function Test-AndCollectTools([string]$toolsFile) {
                     Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;using System.Text;public class WinEnum{public delegate bool Cb(IntPtr h,IntPtr l);[DllImport("user32.dll")]public static extern bool EnumWindows(Cb cb,IntPtr p);[DllImport("user32.dll")]public static extern int GetWindowText(IntPtr h,StringBuilder s,int n);[DllImport("user32.dll")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);[DllImport("user32.dll")]public static extern bool IsWindowVisible(IntPtr h);}'
                     $titles = New-Object Collections.Generic.List[string]
                     [void][WinEnum]::EnumWindows({ param($h,$l) $pid2 = 0; [void][WinEnum]::GetWindowThreadProcessId($h,[ref]$pid2); if ($pid2 -eq $process.Id -and [WinEnum]::IsWindowVisible($h)) { $sb = New-Object Text.StringBuilder 512; [void][WinEnum]::GetWindowText($h,$sb,512); $titles.Add($sb.ToString()) }; return $true }, [IntPtr]::Zero)
-                    Write-Host "表示中のウィンドウ: $($titles -join ' | ')"
-                } catch { Write-Host "ウィンドウ列挙に失敗: $_" }
-                Write-Host "stage の中身: $((Get-ChildItem -LiteralPath $stage | ForEach-Object Name) -join ', ')"
+                    $diag += " 表示中='$($titles -join ' | ')'"
+                } catch { $diag += " ウィンドウ列挙失敗=$_" }
+                $diag += " stage=$((Get-ChildItem -LiteralPath $stage | ForEach-Object Name) -join ',')"
                 $shareDir = Join-Path $stage 'share'
-                if (Test-Path -LiteralPath $shareDir) { Write-Host "share の中身: $((Get-ChildItem -LiteralPath $shareDir | ForEach-Object Name) -join ', ')" }
+                if (Test-Path -LiteralPath $shareDir) { $diag += " share=$((Get-ChildItem -LiteralPath $shareDir | ForEach-Object Name) -join ',')" }
+                $libDir = Join-Path $stage 'lib'
+                if (Test-Path -LiteralPath $libDir) { $diag += " lib=$((Get-ChildItem -LiteralPath $libDir -Directory | ForEach-Object Name) -join ',')" }
                 throw "作った Kdenlive の AI の窓口が、2 分待っても答えません。$diag $lastError"
             }
             Start-Sleep -Seconds 1
@@ -573,6 +575,14 @@ try {
             if ($skip -contains $dir.Name) { continue }
             Copy-Item -LiteralPath $dir.FullName -Destination (Join-Path $stage "share\$($dir.Name)") -Recurse -Force
             Write-Host "パッケージに無かったデータを足しました: share\$($dir.Name)"
+        }
+    }
+    # MLT のプラグイン（lib/mlt*）もパッケージに入らないことがある
+    foreach ($dir in Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'lib') -Directory -Filter 'mlt*') {
+        $dest = Join-Path $stage "lib\$($dir.Name)"
+        if (-not (Test-Path -LiteralPath $dest)) {
+            Copy-Item -LiteralPath $dir.FullName -Destination $dest -Recurse -Force
+            Write-Host "パッケージに無かったデータを足しました: lib\$($dir.Name)"
         }
     }
     Add-MissingDlls
