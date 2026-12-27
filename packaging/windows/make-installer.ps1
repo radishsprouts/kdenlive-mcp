@@ -113,7 +113,8 @@ function Invoke-InCraft([string]$what, [string]$command) {
     if ($CraftMasterDir -and $command -notmatch '^craft\s') {
         # craft 以外（craft-sources.py など）は CraftMaster に渡せない（blueprint 名として扱われる）。
         # Craft の場所を環境変数で示して直接実行する
-        $env:CraftRoot = $CraftRoot
+        # Craft は環境変数 craftRoot が craftenv.ps1 のあるフォルダ（craft）を指す前提で設定を探す
+        $env:craftRoot = Join-Path $CraftRoot 'craft'
         $env:KDEROOT = $CraftRoot
         Invoke-Tool $what 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "$command; exit `$LASTEXITCODE")
         return
