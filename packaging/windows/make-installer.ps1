@@ -515,7 +515,17 @@ try {
     [void](New-Item -ItemType Directory -Force -Path $stage)
     Invoke-Tool '展開' $sevenZip @('x', '-y', '-bso0', '-bsp0', "-o$stage", $Package)
     foreach ($name in 'kdenlive.exe', 'kdenlive_render.exe', 'melt.exe', 'ffmpeg.exe', 'ffprobe.exe') {
-        Assert-Exists (Join-Path $stage "bin\$name") 'パッケージの中身'
+        # CI のパッケージには melt.exe など依存側の実行ファイルが入らないことがある。
+        # Craft に入っている物で補う（DLL はこの後の Add-MissingDlls が補う）
+        $target = Join-Path $stage "bin\$name"
+        if (-not (Test-Path -LiteralPath $target)) {
+            $source = Join-Path $CraftRoot "bin\$name"
+            if (Test-Path -LiteralPath $source) {
+                Copy-Item -LiteralPath $source -Destination $target
+                Write-Host "パッケージに無かった実行ファイルを足しました: $name"
+            }
+        }
+        Assert-Exists $target 'パッケージの中身'
     }
     Add-MissingDlls
     Assert-Redistributable
