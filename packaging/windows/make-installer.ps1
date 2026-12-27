@@ -306,7 +306,7 @@ function Add-Licenses {
     [void](New-Item -ItemType Directory -Path $source)
     $sourceList = Join-Path $work 'source-files.txt'
     # 配る物（-RequireClean）では追跡ファイルだけにする。未追跡の私的ファイルを混ぜない
-    $lsFiles = if ($RequireClean) { @('ls-files') } else { @('ls-files', '-co', '--exclude-standard') }
+    $lsFiles = @(if ($RequireClean) { 'ls-files' } else { 'ls-files'; '-co'; '--exclude-standard' })
     $files = & git -C $repo -c core.quotepath=off @lsFiles |
         Where-Object { $_ -notlike 'packaging/windows/relay/*.jar' -and (Test-Path -LiteralPath (Join-Path $repo $_)) }
     [IO.File]::WriteAllLines($sourceList, [string[]]$files, (New-Object Text.UTF8Encoding($false)))
