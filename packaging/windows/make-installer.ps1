@@ -110,6 +110,14 @@ function Get-SourceVersion {
 
 # Craft の環境（python・git など）でコマンドを動かす。craftenv.ps1 は環境変数を大きく変えるので、別のプロセスにする
 function Invoke-InCraft([string]$what, [string]$command) {
+    if ($CraftMasterDir -and $command -notmatch '^craft\s') {
+        # craft 以外（craft-sources.py など）は CraftMaster に渡せない（blueprint 名として扱われる）。
+        # Craft の場所を環境変数で示して直接実行する
+        $env:CraftRoot = $CraftRoot
+        $env:KDEROOT = $CraftRoot
+        Invoke-Tool $what 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "$command; exit `$LASTEXITCODE")
+        return
+    }
     if ($CraftMasterDir) {
         $craftArgs = [regex]::Matches(($command -replace '^craft\s+', ''), "'[^']*'|\S+") |
             ForEach-Object { $_.Value.Trim("'") }
