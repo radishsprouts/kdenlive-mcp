@@ -446,7 +446,11 @@ function Test-AndCollectTools([string]$toolsFile) {
         $deadline = (Get-Date).AddSeconds(120)
         while (-not $text) {
             if ($process.HasExited) { throw "作った Kdenlive が起動の途中で終了しました（終了コード $($process.ExitCode)）" }
-            if ((Get-Date) -gt $deadline) { throw "作った Kdenlive の AI の窓口が、2 分待っても答えません。$lastError" }
+            if ((Get-Date) -gt $deadline) {
+                $process.Refresh()
+                $diag = "応答=$($process.Responding) ウィンドウ='$($process.MainWindowTitle)' トークンファイル=$(Test-Path -LiteralPath $tokenFile) 読み込んだDLL=$(@($process.Modules).Count)個"
+                throw "作った Kdenlive の AI の窓口が、2 分待っても答えません。$diag $lastError"
+            }
             Start-Sleep -Seconds 1
             if (-not (Test-Path -LiteralPath $tokenFile)) { continue }
             $token = [IO.File]::ReadAllText($tokenFile).Trim()
