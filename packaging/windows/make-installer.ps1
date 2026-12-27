@@ -436,9 +436,17 @@ function Test-AndCollectTools([string]$toolsFile) {
     $start.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
     $start.EnvironmentVariables['KDENLIVE_AI_CONTROL_PORT'] = "$port"
     $start.EnvironmentVariables['KDENLIVE_AI_TOKEN_DIR'] = $tokenDir
+    # 起動で止まった時の理由を残す
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $errLog = Join-Path $work 'check-stderr.log'
     $process = $null
+    $errTask = $null
+    $outTask = $null
     try {
         $process = [Diagnostics.Process]::Start($start)
+        $errTask = $process.StandardError.ReadToEndAsync()
+        $outTask = $process.StandardOutput.ReadToEndAsync()
         $tokenFile = Join-Path $tokenDir "app-kdenlive-$port.token"
         $body = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
         $text = $null
@@ -471,6 +479,13 @@ function Test-AndCollectTools([string]$toolsFile) {
         $cache = $cache.Substring(0, $cache.Length - 1)
         $count = @(($cache | ConvertFrom-Json).tools).Count
         if ($count -lt 1) { throw 'ツールの一覧が空です' }
+    } catch {
+        $failure = $_
+        if ($process -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+        foreach ($task in @($errTask, $outTask)) {
+            if ($task) { try { $logText = $task.Result; if ($logText) { Write-Host "--- Kdenlive の出力（末尾）---`n$($logText.Substring([Math]::Max(0, $logText.Length - 4000)))" } } catch { } }
+        }
+        throw $failure
     } finally {
         # 自分が起動した物（作業フォルダの中のプログラム）だけを止める
         if ($process -and -not $process.HasExited) { [void]$process.CloseMainWindow(); [void]$process.WaitForExit(8000) }
