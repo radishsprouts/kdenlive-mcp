@@ -61,5 +61,5 @@ function Sync-PinnedBlueprints {
 }
 
 function Get-SrcDir {
-    return ($env:GITHUB_WORKSPACE -replace '\', '/')
+    return ($env:GITHUB_WORKSPACE -replace '\\', '/')
 }
