@@ -607,6 +607,16 @@ try {
             Write-Host "パッケージに無かったデータを足しました: lib\$($dir.Name)"
         }
     }
+    # Qt プラグイン（platforms 等）もパッケージに入らないことがある
+    $skipPlugins = @('designer', 'help', 'qmllint', 'qmlls', 'qmltooling')
+    foreach ($dir in Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'plugins') -Directory) {
+        if ($skipPlugins -contains $dir.Name) { continue }
+        $dest = Join-Path $stage "plugins\$($dir.Name)"
+        if (-not (Test-Path -LiteralPath $dest)) {
+            Copy-Item -LiteralPath $dir.FullName -Destination $dest -Recurse -Force
+            Write-Host "パッケージに無かったデータを足しました: plugins\$($dir.Name)"
+        }
+    }
     Add-MissingDlls
     Assert-Redistributable
     Add-McpFiles (Join-Path $stage 'mcp')
