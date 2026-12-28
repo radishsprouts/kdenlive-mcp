@@ -611,10 +611,10 @@ try {
     $skipPlugins = @('designer', 'help', 'qmllint', 'qmlls', 'qmltooling')
     foreach ($dir in Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'plugins') -Directory) {
         if ($skipPlugins -contains $dir.Name) { continue }
-        $dest = Join-Path $stage "plugins\$($dir.Name)"
+        $dest = Join-Path $stage "bin\plugins\$($dir.Name)"
         if (-not (Test-Path -LiteralPath $dest)) {
             Copy-Item -LiteralPath $dir.FullName -Destination $dest -Recurse -Force
-            Write-Host "パッケージに無かったデータを足しました: plugins\$($dir.Name)"
+            Write-Host "パッケージに無かったデータを足しました: bin\plugins\$($dir.Name)"
         }
     }
     Add-MissingDlls
