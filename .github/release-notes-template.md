@@ -44,6 +44,6 @@ Get-FileHash .\Kdenlive-MCP-{{ASSET_TAG}}-Setup.exe -Algorithm SHA256
 ### ライセンスとソース
 
 Kdenlive 本体と AI の窓口は、GNU General Public License バージョン 3（または KDE e.V. が認めた後のバージョン）で配布しています。
-この版を作った時のソース一式は、インストーラーの中（インストール先の `source` フォルダ）に入っています。
+このバージョンを作った時のソース一式は、インストーラーの中（インストール先の `source` フォルダ）に入っています。
 一緒に入っている物（中継サーバー、Java の実行環境、文字起こしの道具、ライブラリ）は、それぞれのライセンスの条件に従ってください。
 一覧とライセンスの文、ソースの入手先は、インストール先の `licenses\THIRD-PARTY.txt` と `licenses` フォルダにあります。

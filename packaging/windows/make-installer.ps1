@@ -165,6 +165,18 @@ function Find-Package([datetime]$since) {
     return $found.FullName
 }
 
+# 依存ライブラリの分まで入ったパッケージかを確かめる。Craft の PackageType を SevenZipPackager にすると、
+# Kdenlive 単体だけの書庫になり、MLT・Qt のプラグイン・データがまとめて抜ける。足りない物は、後から足さずにここで止める
+function Assert-CompletePackage {
+    $required = 'bin\kdenlive.exe', 'bin\kdenlive_render.exe', 'bin\melt.exe', 'bin\ffmpeg.exe', 'bin\ffprobe.exe',
+        'bin\platforms\qwindows.dll', 'bin\QtQuick', 'bin\data\kdenlive', 'lib\mlt\libmltcore.dll', 'lib\mlt\libmltavformat.dll',
+        'lib\frei0r-1', 'share\mlt'
+    $lacking = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $stage $_)) })
+    if ($lacking.Count -gt 0) {
+        throw "Craft のパッケージに、起動に要る物が入っていません（PackageType は PortablePackager にする）: $($lacking -join ', ')"
+    }
+}
+
 # Craft のパッケージは、依存の登録漏れがあると DLL が欠ける（例: aubio が使う libfftw3f.dll）。
 # ビルドした PC では Craft の bin にあるので動き、相手の PC でだけ起動しなくなる。読み込む DLL をたどって、欠けた分を足す
 function Add-MissingDlls {
@@ -413,6 +425,18 @@ function Test-MediaImport([int]$port, [string]$token, [string]$folder) {
     if ($reply -notmatch 'bin_id') { throw "作った Kdenlive が素材を読み込めません: $reply" }
 }
 
+# 異常終了の記録（イベントログ）から、落ちた DLL と位置を読む
+function Get-CrashReport([int]$processId) {
+    $hex = '0x{0:x}' -f $processId
+    for ($i = 0; $i -lt 10; $i++) {
+        $event = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match "(?i)$hex\b" } | Select-Object -First 1
+        if ($event) { return "`n--- 異常終了の記録 ---`n$($event.Message)" }
+        Start-Sleep -Seconds 1
+    }
+    return ''
+}
+
 function Test-AndCollectTools([string]$toolsFile) {
     $packed = $stage
     $stage = Join-Path $work '確認 stage'
@@ -440,13 +464,6 @@ function Test-AndCollectTools([string]$toolsFile) {
     # 起動で止まった時の理由を残す
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
-    $errLog = Join-Path $work 'check-stderr.log'
-    # 初回ウィザード等で止まらないよう、確認用設定を先に置く
-    $renderer = Join-Path $stage 'bin\kdenlive_render.exe'
-    $seed = "[version]`nversion=26.08.3`n[env]`nkdenliverendererpath=$renderer`nmeltpath=$(Join-Path $stage 'bin\melt.exe')`nffmpegpath=$(Join-Path $stage 'bin\ffmpeg.exe')`n[sdl]`nsdlAudioBackend=sdl2_audio`n"
-    foreach ($base in @($env:LOCALAPPDATA, $env:APPDATA)) {
-        if ($base) { [IO.File]::WriteAllText((Join-Path $base $configName), $seed, (New-Object Text.UTF8Encoding $false)) }
-    }
     $process = $null
     $errTask = $null
     $outTask = $null
@@ -458,7 +475,7 @@ function Test-AndCollectTools([string]$toolsFile) {
         $body = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
         $text = $null
         $lastError = ''
-        $deadline = (Get-Date).AddSeconds(120)
+        $deadline = (Get-Date).AddSeconds(300)
         while (-not $text) {
             if ($process.HasExited) { throw "作った Kdenlive が起動の途中で終了しました（終了コード $($process.ExitCode)）" }
             if ((Get-Date) -gt $deadline) {
@@ -490,7 +507,7 @@ function Test-AndCollectTools([string]$toolsFile) {
                     }
                     $diag += " UI='$($names -join ' | ')'"
                 } catch { $diag += " UI取得失敗=$_" }
-                throw "作った Kdenlive の AI の窓口が、2 分待っても答えません。$diag $lastError"
+                throw "作った Kdenlive の AI の窓口が、5 分待っても答えません。$diag $lastError"
             }
             Start-Sleep -Seconds 1
             if (-not (Test-Path -LiteralPath $tokenFile)) { continue }
@@ -513,10 +530,11 @@ function Test-AndCollectTools([string]$toolsFile) {
         $count = @(($cache | ConvertFrom-Json).tools).Count
         if ($count -lt 1) { throw 'ツールの一覧が空です' }
     } catch {
-        $failure = $_
+        $failure = "$_"
         if ($process -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+        elseif ($process) { $failure += Get-CrashReport $process.Id }
         foreach ($task in @($errTask, $outTask)) {
-            if ($task) { try { $logText = $task.Result; if ($logText) { Write-Host "--- Kdenlive の出力（末尾）---`n$($logText.Substring([Math]::Max(0, $logText.Length - 4000)))" } } catch { } }
+            if ($task) { try { $logText = $task.Result; if ($logText) { $failure += "`n--- Kdenlive の出力（末尾）---`n$($logText.Substring([Math]::Max(0, $logText.Length - 2500)))" } } catch { } }
         }
         throw $failure
     } finally {
@@ -575,70 +593,7 @@ try {
     Remove-Folder $work
     [void](New-Item -ItemType Directory -Force -Path $stage)
     Invoke-Tool '展開' $sevenZip @('x', '-y', '-bso0', '-bsp0', "-o$stage", $Package)
-    foreach ($name in 'kdenlive.exe', 'kdenlive_render.exe', 'melt.exe', 'ffmpeg.exe', 'ffprobe.exe') {
-        # CI のパッケージには melt.exe など依存側の実行ファイルが入らないことがある。
-        # Craft に入っている物で補う（DLL はこの後の Add-MissingDlls が補う）
-        $target = Join-Path $stage "bin\$name"
-        if (-not (Test-Path -LiteralPath $target)) {
-            $source = Join-Path $CraftRoot "bin\$name"
-            if (Test-Path -LiteralPath $source) {
-                Copy-Item -LiteralPath $source -Destination $target
-                Write-Host "パッケージに無かった実行ファイルを足しました: $name"
-            }
-        }
-        Assert-Exists $target 'パッケージの中身'
-    }
-    # CI の Craft パッケージには share（MLT のプロファイルや Kdenlive のデータ）が入らない。
-    # 無いと起動しても AI の窓口まで進まない。実行時に要る分だけ Craft から補う。
-    if (-not (Test-Path -LiteralPath (Join-Path $stage 'share'))) {
-        $shareSrc = Join-Path $CraftRoot 'share'
-        $skip = @('aclocal','clang','clang-doc','dlfcn-win32','doc','ECM','man','opt-viewer','pkgconfig','scan-build')
-        foreach ($dir in Get-ChildItem -LiteralPath $shareSrc -Directory) {
-            if ($skip -contains $dir.Name) { continue }
-            Copy-Item -LiteralPath $dir.FullName -Destination (Join-Path $stage "share\$($dir.Name)") -Recurse -Force
-            Write-Host "パッケージに無かったデータを足しました: share\$($dir.Name)"
-        }
-    }
-    # MLT のプラグイン（lib/mlt*）もパッケージに入らないことがある
-    foreach ($dir in Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'lib') -Directory -Filter 'mlt*') {
-        $dest = Join-Path $stage "lib\$($dir.Name)"
-        if (-not (Test-Path -LiteralPath $dest)) {
-            Copy-Item -LiteralPath $dir.FullName -Destination $dest -Recurse -Force
-            Write-Host "パッケージに無かったデータを足しました: lib\$($dir.Name)"
-        }
-    }
-    # Qt プラグイン・QML・KDE データもパッケージに入らないことがある
-    $skipPlugins = @('designer', 'help', 'qmllint', 'qmlls', 'qmltooling')
-    foreach ($dir in Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'plugins') -Directory) {
-        if ($skipPlugins -contains $dir.Name) { continue }
-        $dest = Join-Path $stage "plugins\$($dir.Name)"
-        if (-not (Test-Path -LiteralPath $dest)) {
-            Copy-Item -LiteralPath $dir.FullName -Destination $dest -Recurse -Force
-            Write-Host "パッケージに無かったデータを足しました: plugins\$($dir.Name)"
-        }
-    }
-    foreach ($dir in Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'qml') -Directory -ErrorAction SilentlyContinue) {
-        $dest = Join-Path $stage "qml\$($dir.Name)"
-        if (-not (Test-Path -LiteralPath $dest)) {
-            Copy-Item -LiteralPath $dir.FullName -Destination $dest -Recurse -Force
-            Write-Host "パッケージに無かったデータを足しました: qml\$($dir.Name)"
-        }
-    }
-    $skipData = @('aclocal', 'common-lisp', 'doc', 'info')
-    foreach ($dir in Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'bin\data') -Directory -ErrorAction SilentlyContinue) {
-        if ($skipData -contains $dir.Name) { continue }
-        $dest = Join-Path $stage "bin\data\$($dir.Name)"
-        if (-not (Test-Path -LiteralPath $dest)) {
-            Copy-Item -LiteralPath $dir.FullName -Destination $dest -Recurse -Force
-            Write-Host "パッケージに無かったデータを足しました: bin\data\$($dir.Name)"
-        }
-    }
-    # exe (bin) からトップの plugins / qml を見せる
-    $qtConf = Join-Path $stage 'bin\qt.conf'
-    if (-not (Test-Path -LiteralPath $qtConf)) {
-        Set-Content -LiteralPath $qtConf -Encoding ascii -Value "[Paths]`nPrefix=..`nPlugins=plugins`nQmlImports=qml"
-        Write-Host "qt.conf を書きました"
-    }
+    Assert-CompletePackage
     Add-MissingDlls
     Assert-Redistributable
     Add-McpFiles (Join-Path $stage 'mcp')

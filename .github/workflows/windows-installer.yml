@@ -112,7 +112,20 @@ jobs:
           # ここで作り直しておくと、actions/cache に入って build ジョブでもそのまま使える。
           # build-ffmpeg.ps1 は craftenv.ps1 経由で craft を呼ぶが、それは CI の環境では
           # 失敗して終了コード0で素通りする。CI では依存インストールと同じ CraftMaster 経由で作る
+          # キャッシュに作り直した物が残っていれば、作り直さない
           . .github/craftmaster/craft-common.ps1
+          $ffmpeg = 'C:\CR\windows-mingw_64-gcc\bin\ffmpeg.exe'
+          if (Test-Path $ffmpeg) {
+            $saved = $env:PATH
+            $env:PATH = "C:\CR\windows-mingw_64-gcc\bin;$env:PATH"
+            $license = (& $ffmpeg -hide_banner -L) -join "`n"
+            $code = $LASTEXITCODE
+            $env:PATH = $saved
+            if ($code -eq 0 -and $license -match 'GNU General Public License' -and $license -notmatch 'nonfree') {
+              Write-Host 'FFmpeg は再配布できる設定です（作り直しません）'
+              exit 0
+            }
+          }
           $bp = 'C:\CR\windows-mingw_64-gcc\etc\blueprints\locations\craft-blueprints-kde\libs\ffmpeg\ffmpeg.py'
           $orig = [IO.File]::ReadAllBytes($bp)
           $text = [Text.Encoding]::UTF8.GetString($orig)
@@ -278,7 +291,8 @@ jobs:
           . .github/craftmaster/craft-common.ps1
           Show-Disk 'インストーラー作成の前'
           $src = Get-SrcDir
-          $env:KDENLIVE_INSTALLER_CRAFT_OPTIONS = "kdenlive.srcDir=$src;[Packager]PackageType=SevenZipPackager;[CodeSigning]Enabled=False"
+          # PortablePackager は依存の分まで集める。SevenZipPackager は Kdenlive 単体だけなので使わない
+          $env:KDENLIVE_INSTALLER_CRAFT_OPTIONS = "kdenlive.srcDir=$src;[Packager]PackageType=PortablePackager;[CodeSigning]Enabled=False"
           # craftenv.ps1 は CI の環境で失敗するので、craft は CraftMaster 経由で呼ぶ
           $env:KDENLIVE_INSTALLER_CRAFTMASTER = 'C:\CM'
           # 作業ツリーを汚さないよう、出力はワークスペースの外に置く（ソース zip と dirty 判定のため）
