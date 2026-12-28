@@ -436,6 +436,7 @@ function Test-AndCollectTools([string]$toolsFile) {
     $start.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
     $start.EnvironmentVariables['KDENLIVE_AI_CONTROL_PORT'] = "$port"
     $start.EnvironmentVariables['KDENLIVE_AI_TOKEN_DIR'] = $tokenDir
+    $start.EnvironmentVariables['QT_FORCE_STDERR_LOGGING'] = '1'
     # 起動で止まった時の理由を残す
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
@@ -474,6 +475,21 @@ function Test-AndCollectTools([string]$toolsFile) {
                 if (Test-Path -LiteralPath $shareDir) { $diag += " share=$((Get-ChildItem -LiteralPath $shareDir | ForEach-Object Name) -join ',')" }
                 $libDir = Join-Path $stage 'lib'
                 if (Test-Path -LiteralPath $libDir) { $diag += " lib=$((Get-ChildItem -LiteralPath $libDir -Directory | ForEach-Object Name) -join ',')" }
+                $mltMods = @($process.Modules | Where-Object { $_.FileName -match '\\lib\\mlt\\' })
+                $diag += " mltDLL=$($mltMods.Count)個"
+                try {
+                    $listen = @(Get-NetTCPConnection -State Listen -OwningProcess $process.Id -ErrorAction SilentlyContinue)
+                    $diag += " listen=$($listen.Count)件"
+                } catch { $diag += " listen確認失敗" }
+                try {
+                    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+                    $rootEl = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+                    $names = @()
+                    foreach ($el in $rootEl.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+                        if ($el.Current.Name) { $names += $el.Current.Name }
+                    }
+                    $diag += " UI='$($names -join ' | ')'"
+                } catch { $diag += " UI取得失敗=$_" }
                 throw "作った Kdenlive の AI の窓口が、2 分待っても答えません。$diag $lastError"
             }
             Start-Sleep -Seconds 1
