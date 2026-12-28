@@ -440,6 +440,12 @@ function Test-AndCollectTools([string]$toolsFile) {
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     $errLog = Join-Path $work 'check-stderr.log'
+    # 初回ウィザード等で止まらないよう、確認用設定を先に置く
+    $renderer = Join-Path $stage 'bin\kdenlive_render.exe'
+    $seed = "[version]`nversion=26.08.3`n[env]`nkdenliverendererpath=$renderer`nmeltpath=$(Join-Path $stage 'bin\melt.exe')`nffmpegpath=$(Join-Path $stage 'bin\ffmpeg.exe')`n[sdl]`nsdlAudioBackend=sdl2_audio`n"
+    foreach ($base in @($env:LOCALAPPDATA, $env:APPDATA)) {
+        if ($base) { [IO.File]::WriteAllText((Join-Path $base $configName), $seed, (New-Object Text.UTF8Encoding $false)) }
+    }
     $process = $null
     $errTask = $null
     $outTask = $null
