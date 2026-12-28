@@ -607,15 +607,37 @@ try {
             Write-Host "パッケージに無かったデータを足しました: lib\$($dir.Name)"
         }
     }
-    # Qt プラグイン（platforms 等）もパッケージに入らないことがある
+    # Qt プラグイン・QML・KDE データもパッケージに入らないことがある
     $skipPlugins = @('designer', 'help', 'qmllint', 'qmlls', 'qmltooling')
     foreach ($dir in Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'plugins') -Directory) {
         if ($skipPlugins -contains $dir.Name) { continue }
-        $dest = Join-Path $stage "bin\plugins\$($dir.Name)"
+        $dest = Join-Path $stage "plugins\$($dir.Name)"
         if (-not (Test-Path -LiteralPath $dest)) {
             Copy-Item -LiteralPath $dir.FullName -Destination $dest -Recurse -Force
-            Write-Host "パッケージに無かったデータを足しました: bin\plugins\$($dir.Name)"
+            Write-Host "パッケージに無かったデータを足しました: plugins\$($dir.Name)"
         }
+    }
+    foreach ($dir in Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'qml') -Directory -ErrorAction SilentlyContinue) {
+        $dest = Join-Path $stage "qml\$($dir.Name)"
+        if (-not (Test-Path -LiteralPath $dest)) {
+            Copy-Item -LiteralPath $dir.FullName -Destination $dest -Recurse -Force
+            Write-Host "パッケージに無かったデータを足しました: qml\$($dir.Name)"
+        }
+    }
+    $skipData = @('aclocal', 'common-lisp', 'doc', 'info')
+    foreach ($dir in Get-ChildItem -LiteralPath (Join-Path $CraftRoot 'bin\data') -Directory -ErrorAction SilentlyContinue) {
+        if ($skipData -contains $dir.Name) { continue }
+        $dest = Join-Path $stage "bin\data\$($dir.Name)"
+        if (-not (Test-Path -LiteralPath $dest)) {
+            Copy-Item -LiteralPath $dir.FullName -Destination $dest -Recurse -Force
+            Write-Host "パッケージに無かったデータを足しました: bin\data\$($dir.Name)"
+        }
+    }
+    # exe (bin) からトップの plugins / qml を見せる
+    $qtConf = Join-Path $stage 'bin\qt.conf'
+    if (-not (Test-Path -LiteralPath $qtConf)) {
+        Set-Content -LiteralPath $qtConf -Encoding ascii -Value "[Paths]`nPrefix=..`nPlugins=plugins`nQmlImports=qml"
+        Write-Host "qt.conf を書きました"
     }
     Add-MissingDlls
     Assert-Redistributable
