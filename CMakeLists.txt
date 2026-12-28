@@ -233,6 +233,18 @@ configure_file(config-kdenlive.h.cmake config-kdenlive.h @ONLY)
 set(CMAKE_POSITION_INDEPENDENT_CODE TRUE)
 
 # Sources
+# MLT opens its modules, data and media through the ANSI functions of Windows. With the code page of the system
+# language, a path with other characters (Japanese on an English Windows) cannot be opened.
+# This makes UTF-8 the code page of the program
+function(kdenlive_use_utf8_code_page target)
+    if(MSVC)
+        target_sources(${target} PRIVATE ${CMAKE_SOURCE_DIR}/data/windows/utf8.manifest)
+    else()
+        target_sources(${target} PRIVATE ${CMAKE_SOURCE_DIR}/data/windows/utf8.rc)
+        target_include_directories(${target} PRIVATE ${CMAKE_SOURCE_DIR}/data/windows)
+    endif()
+endfunction()
+
 add_subdirectory(src)
 add_subdirectory(renderer)
 add_subdirectory(thumbnailer)

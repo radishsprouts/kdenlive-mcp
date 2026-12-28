@@ -1,0 +1,5 @@
+// SPDX-FileCopyrightText: 2026 radishsprouts
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+
+// 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, 24 = RT_MANIFEST
+1 24 "utf8.manifest"

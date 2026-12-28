@@ -211,6 +211,11 @@ qt_add_executable(kdenlive MACOSX_BUNDLE main.cpp ${kdenlive_extra_SRCS} ${kdenl
 target_include_directories(kdenlive
     PRIVATE ${CMAKE_BINARY_DIR}
     )
+if(WIN32)
+    kdenlive_use_utf8_code_page(kdenlive)
+    # melt.exe comes from MLT and has no manifest of its own, so Windows reads the one next to it
+    install(FILES ${CMAKE_SOURCE_DIR}/data/windows/utf8.manifest DESTINATION ${KDE_INSTALL_BINDIR} RENAME melt.exe.manifest)
+endif()
 
 if (APPLE)
 # Apple app package

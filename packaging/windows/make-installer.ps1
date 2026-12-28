@@ -168,7 +168,7 @@ function Find-Package([datetime]$since) {
 # 依存ライブラリの分まで入ったパッケージかを確かめる。Craft の PackageType を SevenZipPackager にすると、
 # Kdenlive 単体だけの書庫になり、MLT・Qt のプラグイン・データがまとめて抜ける。足りない物は、後から足さずにここで止める
 function Assert-CompletePackage {
-    $required = 'bin\kdenlive.exe', 'bin\kdenlive_render.exe', 'bin\melt.exe', 'bin\ffmpeg.exe', 'bin\ffprobe.exe',
+    $required = 'bin\kdenlive.exe', 'bin\kdenlive_render.exe', 'bin\melt.exe', 'bin\melt.exe.manifest', 'bin\ffmpeg.exe', 'bin\ffprobe.exe',
         'bin\platforms\qwindows.dll', 'bin\QtQuick', 'bin\data\kdenlive', 'lib\mlt\libmltcore.dll', 'lib\mlt\libmltavformat.dll',
         'lib\frei0r-1', 'share\mlt'
     $lacking = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $stage $_)) })
@@ -326,6 +326,65 @@ function Add-Licenses {
     try { Invoke-Tool 'ソースの圧縮' $sevenZip @('a', '-tzip', '-mx=7', '-scsUTF-8', '-bso0', '-bsp0', (Join-Path $source 'kdenlive-mcp-source.zip'), "@$sourceList") } finally { Pop-Location }
 }
 
+# exe のマニフェストに「文字コードは UTF-8」を足す。Windows の言語の文字コードで表せない文字を含むフォルダでも動くようにする
+function Set-Utf8CodePage([string]$exe) {
+    if (-not ('ManifestEditor' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class ManifestEditor {
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibraryEx(string f, IntPtr r, uint flags);
+    [DllImport("kernel32")] static extern bool FreeLibrary(IntPtr m);
+    [DllImport("kernel32", SetLastError = true)] static extern IntPtr FindResourceEx(IntPtr m, IntPtr type, IntPtr name, ushort lang);
+    [DllImport("kernel32")] static extern IntPtr LoadResource(IntPtr m, IntPtr r);
+    [DllImport("kernel32")] static extern IntPtr LockResource(IntPtr r);
+    [DllImport("kernel32")] static extern int SizeofResource(IntPtr m, IntPtr r);
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr BeginUpdateResource(string f, bool delete);
+    [DllImport("kernel32", SetLastError = true)] static extern bool UpdateResource(IntPtr h, IntPtr type, IntPtr name, ushort lang, byte[] data, int size);
+    [DllImport("kernel32", SetLastError = true)] static extern bool EndUpdateResource(IntPtr h, bool discard);
+    [DllImport("imagehlp", SetLastError = true)] static extern bool ImageRemoveCertificate(IntPtr file, int index);
+    static readonly ushort[] Languages = { 1033, 0 };
+    public static string Read(string exe, out ushort language) {
+        IntPtr m = LoadLibraryEx(exe, IntPtr.Zero, 2);
+        if (m == IntPtr.Zero) throw new Win32Exception();
+        try {
+            foreach (ushort l in Languages) {
+                IntPtr r = FindResourceEx(m, (IntPtr)24, (IntPtr)1, l);
+                if (r == IntPtr.Zero) continue;
+                byte[] b = new byte[SizeofResource(m, r)];
+                Marshal.Copy(LockResource(LoadResource(m, r)), b, 0, b.Length);
+                language = l;
+                return Encoding.UTF8.GetString(b);
+            }
+        } finally { FreeLibrary(m); }
+        throw new InvalidOperationException("manifest not found: " + exe);
+    }
+    public static void Write(string exe, string text, ushort language) {
+        // 中身を変えると元の署名は無効になる。無効な署名を残さず外す
+        using (FileStream f = new FileStream(exe, FileMode.Open, FileAccess.ReadWrite)) ImageRemoveCertificate(f.SafeFileHandle.DangerousGetHandle(), 0);
+        byte[] b = new UTF8Encoding(false).GetBytes(text);
+        IntPtr h = BeginUpdateResource(exe, false);
+        if (h == IntPtr.Zero) throw new Win32Exception();
+        if (!UpdateResource(h, (IntPtr)24, (IntPtr)1, language, b, b.Length)) { int e = Marshal.GetLastWin32Error(); EndUpdateResource(h, true); throw new Win32Exception(e); }
+        if (!EndUpdateResource(h, false)) throw new Win32Exception();
+    }
+}
+'@
+    }
+    $setting = '<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>'
+    [uint16]$language = 0
+    $text = [ManifestEditor]::Read($exe, [ref]$language)
+    if ($text -match '<activeCodePage') { return }
+    if ($text -notmatch '</(\w+:)?assembly>\s*$') { throw "マニフェストの形が想定と違います: $exe" }
+    $end = $text.LastIndexOf('</')
+    $text = $text.Substring(0, $end) + '<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>' + $setting + '</windowsSettings></application>' + $text.Substring($end)
+    [ManifestEditor]::Write($exe, $text, $language)
+    if ([ManifestEditor]::Read($exe, [ref]$language) -notmatch '<activeCodePage') { throw "マニフェストを書き換えられません: $exe" }
+}
+
 function Add-McpFiles([string]$mcp) {
     [void](New-Item -ItemType Directory -Force -Path $mcp)
     Copy-Item -Path (Join-Path $payload 'README.txt'), (Join-Path $payload 'setup-claude.ps1'), (Join-Path $payload 'voicevox-characters.md') -Destination $mcp
@@ -362,6 +421,7 @@ function Add-McpFiles([string]$mcp) {
     }
     Invoke-Tool 'jlink' (Join-Path $jdk 'bin\jlink.exe') @('--add-modules', (($modules | Select-Object -Unique) -join ','),
         '--strip-debug', '--no-header-files', '--no-man-pages', '--compress', 'zip-6', '--output', (Join-Path $mcp 'jre'))
+    Set-Utf8CodePage (Join-Path $mcp 'jre\bin\java.exe')
     # Java のライセンスの文（legal フォルダ）が入っていない JRE は配らない
     Assert-Exists (Join-Path $mcp 'jre\legal') '同梱 JRE のライセンスの文（jre\legal）'
 
@@ -371,6 +431,7 @@ function Add-McpFiles([string]$mcp) {
         foreach ($name in 'whisper-cli.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-vulkan.dll') {
             Copy-Item -LiteralPath (Join-Path $WhisperDir $name) -Destination $whisper
         }
+        Set-Utf8CodePage (Join-Path $whisper 'whisper-cli.exe')
         # Visual C++ の実行時 DLL（入っていない PC がある）
         $redist = Find-VcRedist
         foreach ($name in 'CRT\msvcp140.dll', 'CRT\vcruntime140.dll', 'CRT\vcruntime140_1.dll', 'OpenMP\vcomp140.dll') {
@@ -388,7 +449,9 @@ function Add-McpFiles([string]$mcp) {
 # 開発環境の無い PC に近い形（PATH は Windows だけ）で起動し、AI の窓口からツールの一覧を受け取る。
 # 一覧は中継サーバーのキャッシュとして同梱する（Kdenlive を一度も起動していない間も、AI からツールが見える）
 #
-# 利用者の名前が日本語の PC では、インストール先のパスにも日本語が入る。その形でも素材を読めることまで確かめる
+# 利用者の名前が日本語の PC では、インストール先のパスにも日本語が入る。その形でも素材を読めることまで確かめる。
+# Windows の言語の文字コードで表せない文字（英語の Windows での日本語など）でも動くよう、日本語とハングルを混ぜる。
+# 両方を表せる言語の設定は無いので、どの PC で作っても同じ確認になる
 function Invoke-CheckTool([int]$port, [string]$token, [string]$request) {
     $client = New-Object Net.WebClient
     $client.Encoding = [Text.Encoding]::UTF8
@@ -437,9 +500,18 @@ function Get-CrashReport([int]$processId) {
     return ''
 }
 
+# 中継サーバーが、このフォルダから起動できるか。つなぐ相手を指定しない時は、案内を出して終了コード 2 で終わる
+# （java.exe が起動できない・jar を開けない時は 1）
+function Test-Relay([string]$mcp) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $output = @(& (Join-Path $mcp 'jre\bin\java.exe') -jar (Join-Path $mcp 'mcp-debugbridge-relay.jar') 2>&1 | ForEach-Object { "$_" }) } finally { $ErrorActionPreference = $previous }
+    if ($LASTEXITCODE -ne 2) { throw "中継サーバーを起動できません（終了コード $LASTEXITCODE）: $($output -join ' ')" }
+}
+
 function Test-AndCollectTools([string]$toolsFile) {
     $packed = $stage
-    $stage = Join-Path $work '確認 stage'
+    $stage = Join-Path $work '確認 확인 stage'
     Remove-Folder $stage
     Move-Item -LiteralPath $packed -Destination $stage
     $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
@@ -468,6 +540,7 @@ function Test-AndCollectTools([string]$toolsFile) {
     $errTask = $null
     $outTask = $null
     try {
+        Test-Relay (Join-Path $stage 'mcp')
         $process = [Diagnostics.Process]::Start($start)
         $errTask = $process.StandardError.ReadToEndAsync()
         $outTask = $process.StandardOutput.ReadToEndAsync()

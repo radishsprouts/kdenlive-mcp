@@ -22,6 +22,9 @@ ecm_qt_declare_logging_category(kdenlive_render_SRCS
 
 add_executable(kdenlive_render ${kdenlive_render_SRCS})
 ecm_mark_nongui_executable(kdenlive_render)
+if(WIN32)
+    kdenlive_use_utf8_code_page(kdenlive_render)
+endif()
 
 target_link_libraries(kdenlive_render
     Qt${QT_MAJOR_VERSION}::Core
